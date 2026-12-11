@@ -658,6 +658,7 @@
 					resultado.attempted,
 					resultado.enumerated,
 					cortada,
+					backup !== "none",
 				);
 				depoisDeApagar(atual.prefixos);
 				return;
@@ -706,12 +707,17 @@
 	 * exclusão apagou tudo que ela tinha achado, e o prefixo CONTINUA com
 	 * chaves por baixo. O item do menu prometeu "Apagar tudo sob este
 	 * prefixo…", então quem clicou precisa ouvir que falta repetir.
+	 *
+	 * `comCopia` decide se a frase aponta o Histórico. Sem cópia, a linha
+	 * existe mas a restauração é recusada (`NoBackup` no Rust): mandar a
+	 * pessoa para lá é prometer uma volta atrás que não há.
 	 */
 	function resumoDoApagado(
 		saidas: number,
 		tentadas: number,
 		prometidas: number,
 		cortada: boolean,
+		comCopia: boolean,
 	): string {
 		if (tentadas < prometidas) {
 			return t("apagarPrefixo.feitoParcial", {
@@ -720,9 +726,18 @@
 			});
 		}
 		if (cortada) {
-			return t("apagarPrefixo.feitoCortado", { n: numero(saidas) });
+			return t(
+				comCopia ? "apagarPrefixo.feitoCortado" : "apagarPrefixo.feitoCortadoSemCopia",
+				{ n: numero(saidas) },
+			);
 		}
-		const chave = saidas === 1 ? "apagarPrefixo.feitoUma" : "apagarPrefixo.feitoVarias";
+		const chave = saidas === 1
+			? comCopia
+				? "apagarPrefixo.feitoUma"
+				: "apagarPrefixo.feitoUmaSemCopia"
+			: comCopia
+				? "apagarPrefixo.feitoVarias"
+				: "apagarPrefixo.feitoVariasSemCopia";
 		return t(chave, { n: numero(saidas) });
 	}
 

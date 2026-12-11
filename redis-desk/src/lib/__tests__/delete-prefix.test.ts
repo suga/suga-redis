@@ -96,26 +96,15 @@ test("mostra a contagem da enumeração, não a da árvore", () => {
 	expect(dialogo).toHaveTextContent("conferidas agora");
 });
 
-test("a opção de cópia vem marcada", async () => {
+test("a opção de cópia vem desmarcada", async () => {
+	// A cópia lê o valor de cada chave antes do UNLINK — em prefixo grande é
+	// ela, e não a exclusão, que faz a janela demorar. Quem quer a rede de
+	// segurança pede; o padrão é apagar rápido.
 	const user = userEvent.setup();
 	const { onConfirmar } = montar({ host: DEV });
 
-	expect(screen.getByLabelText("Guardar uma cópia no histórico antes de apagar")).toBeChecked();
-
-	await user.click(screen.getByRole("button", { name: "Apagar 12.345 chaves" }));
-	expect(onConfirmar).toHaveBeenCalledWith("inline", null);
-});
-
-test("desmarcar a cópia troca o texto do botão e acende o irreversível", async () => {
-	const user = userEvent.setup();
-	const { onConfirmar } = montar({ host: DEV });
-
-	expect(screen.queryByText(/não há volta atrás/)).toBeNull();
-
-	await user.click(screen.getByLabelText("Guardar uma cópia no histórico antes de apagar"));
-
+	expect(screen.getByLabelText("Guardar uma cópia no histórico antes de apagar")).not.toBeChecked();
 	expect(screen.getByText(/não há volta atrás/)).toBeInTheDocument();
-	expect(screen.queryByRole("button", { name: "Apagar 12.345 chaves" })).toBeNull();
 
 	await user.click(
 		screen.getByRole("button", { name: "Apagar 12.345 chaves sem volta atrás" }),
@@ -123,11 +112,30 @@ test("desmarcar a cópia troca o texto do botão e acende o irreversível", asyn
 	expect(onConfirmar).toHaveBeenCalledWith("none", null);
 });
 
-test("avisa quantas são de tipo sem volta atrás, mesmo com a cópia marcada", () => {
+test("marcar a cópia troca o texto do botão e apaga o irreversível", async () => {
+	const user = userEvent.setup();
+	const { onConfirmar } = montar({ host: DEV });
+
+	expect(screen.getByText(/não há volta atrás/)).toBeInTheDocument();
+
+	await user.click(screen.getByLabelText("Guardar uma cópia no histórico antes de apagar"));
+
+	expect(screen.queryByText(/não há volta atrás/)).toBeNull();
+	expect(
+		screen.queryByRole("button", { name: "Apagar 12.345 chaves sem volta atrás" }),
+	).toBeNull();
+
+	await user.click(screen.getByRole("button", { name: "Apagar 12.345 chaves" }));
+	expect(onConfirmar).toHaveBeenCalledWith("inline", null);
+});
+
+test("avisa quantas são de tipo sem volta atrás, mesmo com a cópia marcada", async () => {
+	const user = userEvent.setup();
 	montar({ host: DEV, enumeracao: enumeracaoDe({ unrestorable: 337 }) });
 
 	// Com a cópia marcada — é justamente o caso em que a pessoa se acha
 	// coberta e não está.
+	await user.click(screen.getByLabelText("Guardar uma cópia no histórico antes de apagar"));
 	expect(screen.getByLabelText("Guardar uma cópia no histórico antes de apagar")).toBeChecked();
 
 	const aviso = screen.getByText(/não recria/);
@@ -141,7 +149,7 @@ test("em prod o botão fica travado até o nome do host bater exatamente", async
 	const user = userEvent.setup();
 	const { onConfirmar } = montar({ host: hostDe({ env: "prod", name: "Redis pedidos" }) });
 
-	const apagar = screen.getByRole("button", { name: "Apagar 12.345 chaves" });
+	const apagar = screen.getByRole("button", { name: "Apagar 12.345 chaves sem volta atrás" });
 	expect(apagar).toBeDisabled();
 
 	const campo = screen.getByLabelText("Digite o nome do host para apagar");
@@ -160,7 +168,7 @@ test("em prod o botão fica travado até o nome do host bater exatamente", async
 	expect(apagar).toBeEnabled();
 
 	await user.click(apagar);
-	expect(onConfirmar).toHaveBeenCalledWith("inline", "Redis pedidos");
+	expect(onConfirmar).toHaveBeenCalledWith("none", "Redis pedidos");
 });
 
 test("fora de prod não pede nome nenhum", async () => {
@@ -169,11 +177,11 @@ test("fora de prod não pede nome nenhum", async () => {
 
 	expect(screen.queryByLabelText("Digite o nome do host para apagar")).toBeNull();
 
-	const apagar = screen.getByRole("button", { name: "Apagar 12.345 chaves" });
+	const apagar = screen.getByRole("button", { name: "Apagar 12.345 chaves sem volta atrás" });
 	expect(apagar).toBeEnabled();
 
 	await user.click(apagar);
-	expect(onConfirmar).toHaveBeenCalledWith("inline", null);
+	expect(onConfirmar).toHaveBeenCalledWith("none", null);
 });
 
 test("acima do teto oferece gravar em arquivo e não oferece a cópia embutida", async () => {
@@ -183,13 +191,15 @@ test("acima do teto oferece gravar em arquivo e não oferece a cópia embutida",
 		enumeracao: enumeracaoDe({ count: 100_000, truncated: true }),
 	});
 
-	expect(screen.getByLabelText("Gravar uma cópia em arquivo antes de apagar")).toBeChecked();
+	const arquivo = screen.getByLabelText("Gravar uma cópia em arquivo antes de apagar");
+	expect(arquivo).not.toBeChecked();
 	expect(screen.queryByLabelText("Guardar uma cópia no histórico antes de apagar")).toBeNull();
 	// E diz por quê, com uma frase da própria ressalva: "100.000" sozinho
 	// já viria da contagem e do rótulo do botão, e passaria mesmo se a
 	// ressalva inteira sumisse da tela.
 	expect(screen.getByText(/parou no teto/)).toBeInTheDocument();
 
+	await user.click(arquivo);
 	await user.click(screen.getByRole("button", { name: "Apagar 100.000 chaves" }));
 	expect(onConfirmar).toHaveBeenCalledWith("file", null);
 });
@@ -293,9 +303,11 @@ test("cancelar durante o apagar chama onCancelar", async () => {
 	const user = userEvent.setup();
 	const { onCancelar } = montar({ host: DEV, apagados: 500 });
 
-	expect(screen.getByRole("status")).toHaveTextContent("500");
+	expect(screen.getByTestId("andamento-apagar")).toHaveTextContent("500");
 	// A decisão já foi tomada: não dá para tomá-la de novo no meio.
-	expect(screen.getByRole("button", { name: "Apagar 12.345 chaves" })).toBeDisabled();
+	expect(
+		screen.getByRole("button", { name: "Apagar 12.345 chaves sem volta atrás" }),
+	).toBeDisabled();
 
 	await user.click(screen.getByRole("button", { name: "Cancelar" }));
 	expect(onCancelar).toHaveBeenCalledOnce();

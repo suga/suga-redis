@@ -94,7 +94,13 @@
 	/** Quantos prefixos a lista mostra antes de resumir o resto num número. */
 	const MOSTRADOS = 5;
 
-	let comCopia = $state(true);
+	/**
+	 * Desmarcada por padrão (decisão de produto, dez/2026): a cópia lê o
+	 * valor de cada chave antes do `UNLINK`, e é ela — não a exclusão — que
+	 * faz um prefixo grande demorar. Quem quer a rede de segurança pede; o
+	 * aviso de irreversível e o rótulo do botão já dizem o preço de não pedir.
+	 */
+	let comCopia = $state(false);
 	let digitado = $state("");
 
 	let chrome = $derived(envChrome(host.env));

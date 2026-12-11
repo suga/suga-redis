@@ -325,20 +325,18 @@ test("confirmar chama deletePrefix com a escolha de cópia", async () => {
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
+	await user.click(within(dialogo).getByLabelText("Guardar uma cópia no histórico antes de apagar"));
 	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
 
 	expect(apagou).toHaveBeenCalledWith("enum-1", "inline", null);
 });
 
-test("desmarcar a cópia chega ao Rust como apagar sem cópia", async () => {
+test("sem marcar a cópia chega ao Rust como apagar sem cópia", async () => {
 	const user = userEvent.setup();
 	await montar();
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(
-		within(dialogo).getByLabelText("Guardar uma cópia no histórico antes de apagar"),
-	);
 	await user.click(
 		within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }),
 	);
@@ -364,11 +362,11 @@ test("needs_confirmation reabre o diálogo pedindo o nome digitado", async () =>
 
 	const dialogo = await screen.findByRole("dialog");
 	const campo = within(dialogo).getByLabelText("Digite o nome do host para apagar");
-	const botao = () => within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" });
+	const botao = () => within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" });
 
 	await user.type(campo, "Redis de produção");
 	await user.click(botao());
-	expect(apagou).toHaveBeenLastCalledWith("enum-1", "inline", "Redis de produção");
+	expect(apagou).toHaveBeenLastCalledWith("enum-1", "none", "Redis de produção");
 
 	// A recusa não apagou nada e não consumiu a contagem. O diálogo tem que
 	// voltar USÁVEL — se a trava do segundo clique ficasse presa aqui, a
@@ -378,7 +376,7 @@ test("needs_confirmation reabre o diálogo pedindo o nome digitado", async () =>
 	await user.click(botao());
 
 	await waitFor(() => expect(apagou).toHaveBeenCalledTimes(2));
-	expect(apagou).toHaveBeenLastCalledWith("enum-1", "inline", "Redis de produção");
+	expect(apagou).toHaveBeenLastCalledWith("enum-1", "none", "Redis de produção");
 	expect(enumerou).toHaveBeenCalledTimes(1);
 });
 
@@ -392,7 +390,7 @@ test("dois cliques seguidos em apagar mandam uma chamada só", async () => {
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	const botao = within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" });
+	const botao = within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" });
 
 	// Cliques SÍNCRONOS, sem flush entre eles: um dedo nervoso não espera o
 	// repintar, e com `await` quem recusaria o segundo seria o atributo
@@ -429,14 +427,14 @@ test("o diálogo entra em modo apagando antes do primeiro andamento chegar", asy
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	const botao = within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" });
+	const botao = within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" });
 	await user.click(botao);
 
 	// `apagados` já vale 0 — marcado ANTES de pedir a exclusão, não quando
 	// o primeiro `bulk://delete-progress` chegar. Entre o clique e esse
 	// primeiro evento cabe uma ida ao servidor inteira, e deixar a trava
 	// nascer lá é deixar essa janela aberta para o segundo clique.
-	expect(within(dialogo).getByRole("status")).toHaveTextContent("0");
+	expect(within(dialogo).getByTestId("andamento-apagar")).toHaveTextContent("0");
 	expect(botao).toBeDisabled();
 });
 
@@ -452,6 +450,7 @@ test("BackupTooLarge reabre o diálogo oferecendo gravar em arquivo", async () =
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
+	await user.click(within(dialogo).getByLabelText("Guardar uma cópia no histórico antes de apagar"));
 	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
 
 	// Não vira erro cru: volta como uma escolha, com a razão à vista.
@@ -490,11 +489,11 @@ test("o caminho inteiro das duas recusas: nada apagado, uma varredura só", asyn
 	await montar();
 	await pedirApagarPrefixo();
 
+	const primeiro = await screen.findByRole("dialog");
 	await user.click(
-		within(await screen.findByRole("dialog")).getByRole("button", {
-			name: "Apagar 1.200 chaves",
-		}),
+		within(primeiro).getByLabelText("Guardar uma cópia no histórico antes de apagar"),
 	);
+	await user.click(within(primeiro).getByRole("button", { name: "Apagar 1.200 chaves" }));
 	const comArquivo = await screen.findByRole("dialog");
 	await waitFor(() =>
 		expect(
@@ -538,7 +537,7 @@ test("terminado o apagar, a árvore é relida", async () => {
 
 	const dialogo = await screen.findByRole("dialog");
 	nivel.mockClear();
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }));
 
 	// A raiz é desenhada dos retratos da varredura, não da trie: sem reler,
 	// `sessao` continuaria na tela marcando 1.200 chaves que já não existem.
@@ -559,10 +558,10 @@ test("desistir no meio do apagar pede para parar, em vez de só fechar a janela"
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }));
 
 	entregarSaidas(400);
-	expect(await within(dialogo).findByRole("status")).toHaveTextContent("400");
+	expect(await within(dialogo).findByTestId("andamento-apagar")).toHaveTextContent("400");
 
 	await user.keyboard("{Escape}");
 
@@ -582,7 +581,7 @@ test("uma falha ao apagar aparece na tela", async () => {
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }));
 
 	expect(await screen.findByTestId("erro-apagar")).toHaveTextContent("a conexão caiu no meio");
 	expect(screen.queryByRole("dialog")).toBeNull();
@@ -621,7 +620,7 @@ test("uma releitura que falha depois do apagar não desmente o apagar", async ()
 	nivel.mockRejectedValue({ kind: "unreachable", message: "a conexão caiu depois" });
 
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }));
 
 	// O desfecho continua dito, inteiro: "o que vem depois do ato não pode
 	// desmentir o ato". A falha da releitura entra ao lado, com o nome dela.
@@ -721,7 +720,7 @@ test("uma desistência que falha não diz que o apagar falhou", async () => {
 	});
 	await pedirApagarPrefixo();
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }));
 	await user.keyboard("{Escape}");
 
 	const aviso = await screen.findByTestId("erro-apagar");
@@ -755,7 +754,7 @@ test("a frase do parcial é medida pelo TENTADO, não pelo que o servidor contou
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }));
 
 	const aviso = await screen.findByTestId("aviso-apagar");
 	expect(aviso).not.toHaveTextContent(/parou antes do fim/i);
@@ -776,7 +775,7 @@ test("uma exclusão que parou de verdade diz que o resto continua no banco", asy
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }));
 
 	const aviso = await screen.findByTestId("aviso-apagar");
 	expect(aviso).toHaveTextContent("500 de 1.200");
@@ -802,7 +801,7 @@ test("com a varredura cortada no teto, o desfecho manda repetir a operação", a
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 100.000 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 100.000 chaves sem volta atrás" }));
 
 	const aviso = await screen.findByTestId("aviso-apagar");
 	expect(aviso).toHaveTextContent("100.000");
@@ -889,6 +888,7 @@ test("a janela mostra a leitura da cópia enquanto nenhuma chave saiu", async ()
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
+	await user.click(within(dialogo).getByLabelText("Guardar uma cópia no histórico antes de apagar"));
 	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
 
 	// Antes de qualquer retrato, é o que a janela sempre mostrou.
@@ -912,7 +912,7 @@ test("um desfecho que esta tela não conhece fecha o diálogo em vez de travá-l
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }));
 
 	await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
@@ -931,7 +931,7 @@ test("o desfecho apaga a frase da desistência que não vale mais", async () => 
 	await pedirApagarPrefixo();
 
 	const dialogo = await screen.findByRole("dialog");
-	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }));
 	await user.keyboard("{Escape}");
 	expect(await screen.findByTestId("erro-apagar")).toHaveTextContent(/continua correndo/i);
 
@@ -950,4 +950,39 @@ test("o desfecho apaga a frase da desistência que não vale mais", async () => 
 	// escondia saiu. Deixá-la faria a tela afirmar, lado a lado, que as
 	// chaves saíram e que ainda estão saindo.
 	expect(screen.queryByTestId("erro-apagar")).toBeNull();
+});
+
+// --------------------------------------- a frase não promete o que não há
+
+test("sem cópia, o desfecho não manda procurar volta atrás no Histórico", async () => {
+	const user = userEvent.setup();
+	await montar();
+	await pedirApagarPrefixo();
+
+	const dialogo = await screen.findByRole("dialog");
+	await user.click(
+		within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves sem volta atrás" }),
+	);
+
+	// O Rust recusa restaurar uma linha sem cópia (`NoBackup`): apontar o
+	// Histórico seria mandar a pessoa atrás de algo que não existe.
+	const aviso = await screen.findByTestId("aviso-apagar");
+	expect(aviso).toHaveTextContent("1.200");
+	expect(aviso).not.toHaveTextContent(/Histórico/);
+	expect(aviso).toHaveTextContent(/não há volta atrás/);
+});
+
+test("com cópia, o desfecho aponta a volta atrás no Histórico", async () => {
+	const user = userEvent.setup();
+	await montar();
+	await pedirApagarPrefixo();
+
+	const dialogo = await screen.findByRole("dialog");
+	await user.click(
+		within(dialogo).getByLabelText("Guardar uma cópia no histórico antes de apagar"),
+	);
+	await user.click(within(dialogo).getByRole("button", { name: "Apagar 1.200 chaves" }));
+
+	const aviso = await screen.findByTestId("aviso-apagar");
+	expect(aviso).toHaveTextContent(/aba Histórico/);
 });
