@@ -112,9 +112,16 @@
 	async function buscarAtualizacao() {
 		const achado = oferecer(await procurar(), { naTela: atualizacao, recusada });
 		if (!achado) return;
-		versaoAtual = await getVersion();
 		atualizacao = achado;
 	}
+
+	// A versão vai para o rodapé da coluna de hosts — saber qual está
+	// rodando não pode depender de existir uma mais nova.
+	onMount(() => {
+		getVersion()
+			.then((v) => (versaoAtual = v))
+			.catch(() => {});
+	});
 
 	// Ao abrir e, com o app aberto, de hora em hora — quem não fecha o
 	// programa por dias também fica sabendo. Só AVISA: instalar continua
@@ -140,6 +147,7 @@
 		<aside>
 			<HostList
 				{hosts}
+				versao={versaoAtual}
 				selectedId={aberto?.id ?? null}
 				{falhaExterna}
 				onSelect={(host, motivo) => {

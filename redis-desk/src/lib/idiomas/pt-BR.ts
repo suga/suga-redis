@@ -165,6 +165,7 @@ export const ptBR = {
 	"binario.editarCorromperia": "Valor binário: editar como texto corromperia o conteúdo. Use o painel de leitura para conferi-lo.",
 	"editor.grandeDemaisParaColorir": "Valor grande demais para colorir enquanto se digita. O conteúdo e a validação continuam valendo.",
 	"idioma.rotulo": "Idioma",
+	"app.versao": "Suga-Redis {versao}",
 	"idioma.pt-BR": "Português",
 	"idioma.en": "English",
 	"idioma.es": "Español",

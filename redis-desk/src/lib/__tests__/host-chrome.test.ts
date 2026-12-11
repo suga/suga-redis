@@ -148,3 +148,25 @@ test("endereço comprido continua alcançável inteiro, mesmo cortado na tela", 
 		`${alvo.addr}:${alvo.port}/${alvo.db}`,
 	);
 });
+
+test("o rodapé diz qual versão está rodando", () => {
+	render(HostList, {
+		props: {
+			hosts: [],
+			selectedId: null,
+			falhaExterna: null,
+			versao: "0.4.0",
+			onSelect: vi.fn(),
+			onNew: vi.fn(),
+			onEdit: vi.fn(),
+			onChanged: vi.fn(),
+			onDisconnected: vi.fn(),
+		},
+	});
+	expect(screen.getByTestId("versao")).toHaveTextContent("Suga-Redis 0.4.0");
+});
+
+test("sem versão ainda conhecida, o rodapé não mostra uma linha vazia", () => {
+	montarLista();
+	expect(screen.queryByTestId("versao")).not.toBeInTheDocument();
+});

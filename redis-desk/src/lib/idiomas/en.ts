@@ -167,6 +167,7 @@ export const en: Catalogo = {
 	"binario.editarCorromperia": "Binary value: editing it as text would corrupt the content. Use the reading panel to inspect it.",
 	"editor.grandeDemaisParaColorir": "Value too large to colour while typing. The content and the validation still hold.",
 	"idioma.rotulo": "Language",
+	"app.versao": "Suga-Redis {versao}",
 	"idioma.pt-BR": "Português",
 	"idioma.en": "English",
 	"idioma.es": "Español",

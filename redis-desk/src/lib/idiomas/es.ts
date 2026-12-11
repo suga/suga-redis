@@ -167,6 +167,7 @@ export const es: Catalogo = {
 	"binario.editarCorromperia": "Valor binario: editarlo como texto corrompería el contenido. Usa el panel de lectura para revisarlo.",
 	"editor.grandeDemaisParaColorir": "Valor demasiado grande para colorear mientras se escribe. El contenido y la validación siguen valiendo.",
 	"idioma.rotulo": "Idioma",
+	"app.versao": "Suga-Redis {versao}",
 	"idioma.pt-BR": "Português",
 	"idioma.en": "English",
 	"idioma.es": "Español",
