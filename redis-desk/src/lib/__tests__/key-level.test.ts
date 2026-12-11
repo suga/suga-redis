@@ -227,3 +227,29 @@ test("nível cortado diz quantos está mostrando, em vez de só parecer errado",
 	// Chegou ao fim: nada mais a avisar.
 	expect(screen.queryByTestId("cortado-nivel")).not.toBeInTheDocument();
 });
+
+// ------------------------------------------------- a dica da marcação
+
+test("o rodapé ensina a marcar vários, e depois conta o que foi marcado", async () => {
+	const user = userEvent.setup();
+	montar();
+
+	// jsdom não é Mac: a dica fala em Ctrl.
+	expect(screen.getByTestId("dica-marcar")).toHaveTextContent(
+		"Ctrl+clique marca vários prefixos",
+	);
+
+	await user.keyboard("{Control>}");
+	await user.click(screen.getByRole("button", { name: /catalogo/ }));
+	expect(screen.getByTestId("dica-marcar")).toHaveTextContent("1 prefixo marcado");
+
+	await user.click(screen.getByRole("button", { name: /sessao/ }));
+	await user.keyboard("{/Control}");
+	expect(screen.getByTestId("dica-marcar")).toHaveTextContent("2 prefixos marcados");
+	expect(screen.getByTestId("dica-marcar")).toHaveTextContent("Esc desmarca");
+});
+
+test("banco vazio não ganha dica de marcação", () => {
+	montar([]);
+	expect(screen.queryByTestId("dica-marcar")).toBeNull();
+});

@@ -16,6 +16,7 @@
 	import { errorMessage, loadMoreChildren, treeLevel, type Branch } from "$lib/api";
 	import { numero } from "$lib/formato";
 	import { t } from "$lib/i18n.svelte";
+	import { teclaDeMarcar } from "$lib/plataforma";
 
 	interface Props {
 		hostId: string;
@@ -545,6 +546,7 @@
 	}
 </script>
 
+<div class="arvore">
 <div
 	class="rolagem"
 	use:medir
@@ -609,10 +611,46 @@
 	{/if}
 </div>
 
+{#if linhas.length > 0}
+	<!--
+		A marcação múltipla não tem botão nenhum: vive em ⌘/Ctrl+clique,
+		Shift+clique e no menu do clique direito. Sem esta linha ninguém
+		descobre que dá para apagar vários prefixos de uma vez. Marcado
+		algo, ela passa a dizer o que fazer com a marca.
+	-->
+	<p class="dica" data-testid="dica-marcar">
+		{selecionados.size === 0
+			? t("arvore.dicaMarcar", { mod: teclaDeMarcar() })
+			: selecionados.size === 1
+				? t("arvore.marcadosUm")
+				: t("arvore.marcadosVarios", { n: numero(selecionados.size) })}
+	</p>
+{/if}
+</div>
+
 <style>
-	.rolagem {
+	.arvore {
+		display: flex;
+		flex-direction: column;
 		height: 100%;
+	}
+
+	.rolagem {
+		flex: 1;
+		min-height: 0;
 		overflow-y: auto;
+	}
+
+	.dica {
+		flex: none;
+		margin: 0;
+		padding: 0.35rem 0.8rem;
+		border-top: 1px solid var(--rule);
+		font-size: 0.78rem;
+		color: var(--text-faint);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
 	.vazio {
