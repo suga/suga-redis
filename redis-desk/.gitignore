@@ -13,3 +13,6 @@ vite.config.ts.timestamp-*
 # Versioná-los encheria o histórico do git de binários que ninguém vai
 # comparar. `npm run dist` os recria a qualquer momento.
 /dist
+
+# Arquivos de troca do vim (um vimdiff aberto deixa um ao lado do arquivo).
+.*.swp
