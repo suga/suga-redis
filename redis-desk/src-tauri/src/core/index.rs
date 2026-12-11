@@ -29,12 +29,13 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::stream::{self, StreamExt};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::config::Host;
 use super::conn::{ConnError, Pool};
-use super::keys::{KeyKind, scan_all};
+use super::keys::{KeyKind, KeyMeta, scan_all};
 use super::value::{Value, ValueLimit, ValueView, read_value};
 
 /// Teto de bytes do texto achatado (`body`) guardado por chave — o valor
@@ -50,6 +51,37 @@ const BODY_CAP_BYTES: usize = 64 * 1024;
 /// prático antes mesmo de `BODY_CAP_BYTES` entrar em ação, mas finito para
 /// que uma coleção absurdamente grande não vire um pedido sem fim ao Redis.
 const MAX_ELEMENTS: usize = 20_000;
+
+/// Quantas chaves o `rescan` lê ao mesmo tempo.
+///
+/// Cada leitura custa 4–5 idas e voltas em SEQUÊNCIA (`TYPE`, `PTTL`,
+/// `MEMORY USAGE`, o valor e às vezes a contagem). Lidas uma de cada vez,
+/// numa rede de 30 ms isso dava ~150 ms por chave — 441 chaves levavam mais
+/// de um minuto com o servidor ocioso. A conexão é uma
+/// `MultiplexedConnection`: pedidos concorrentes vão juntos pelo mesmo
+/// socket, e a espera deixa de somar. 32 esconde a latência sem empilhar no
+/// servidor (que atende um comando por vez de qualquer jeito) uma fila que
+/// atrase quem mais estiver usando um banco de produção.
+const READ_CONCURRENCY: usize = 32;
+
+/// Uma leitura do `rescan`, devolvida junto da chave que a pediu.
+///
+/// O stream consome as `KeyMeta` por valor, não por referência, e não é
+/// gosto: com `&KeyMeta` entrando no `.map`, o compilador exige que o
+/// fechamento sirva para QUALQUER tempo de vida do item, não consegue
+/// provar isso, e o futuro do comando Tauri deixa de ser `Send`
+/// ("implementation of `FnOnce` is not general enough").
+async fn ler_para_o_indice<'a>(
+    pool: &'a Pool,
+    host: &'a Host,
+    pw: Option<&'a str>,
+    db: u8,
+    meta: KeyMeta,
+    limit: ValueLimit,
+) -> (KeyMeta, std::result::Result<ValueView, ConnError>) {
+    let lido = read_value(pool, host, pw, db, &meta.key, limit).await;
+    (meta, lido)
+}
 
 /// Erros deste módulo: falha ao abrir/gravar no SQLite do índice ou erro de
 /// conexão propagado de `scan_all`/`read_value`.
@@ -176,14 +208,22 @@ impl Index {
             total_estimate: total,
         });
 
-        let mut rows = Vec::with_capacity(metas.len());
-        for (i, meta) in metas.iter().enumerate() {
-            let limit = ValueLimit {
-                offset: 0,
-                max_bytes: BODY_CAP_BYTES,
-                max_elements: MAX_ELEMENTS,
-            };
-            match read_value(pool, host, pw, db, &meta.key, limit).await {
+        // `buffered` (e não `buffer_unordered`): até `READ_CONCURRENCY`
+        // leituras em voo, mas os resultados saem na ordem do `SCAN`, então
+        // o índice gravado é o mesmo que a leitura sequencial gravava.
+        let limit = ValueLimit {
+            offset: 0,
+            max_bytes: BODY_CAP_BYTES,
+            max_elements: MAX_ELEMENTS,
+        };
+        let mut leituras = stream::iter(metas)
+            .map(move |meta| ler_para_o_indice(pool, host, pw, db, meta, limit))
+            .buffered(READ_CONCURRENCY);
+
+        let mut rows = Vec::with_capacity(total as usize);
+        let mut scanned: u64 = 0;
+        while let Some((meta, lido)) = leituras.next().await {
+            match lido {
                 Ok(view) => rows.push(build_row(&meta.key, &view)),
                 Err(ConnError::KeyGone(_)) => {
                     // Sumiu entre o SCAN (dentro de `scan_all`) e esta
@@ -196,8 +236,9 @@ impl Index {
                     // quando `MEMORY USAGE` falha).
                 }
             }
+            scanned += 1;
             progress(ScanProgress {
-                scanned: (i + 1) as u64,
+                scanned,
                 total_estimate: total,
             });
         }

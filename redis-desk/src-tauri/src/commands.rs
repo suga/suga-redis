@@ -63,10 +63,6 @@ const SEARCH_LIMIT: usize = 200;
 /// diretório de dados do app.
 const DB_FILE: &str = "suga-redis.sqlite";
 
-/// Evento emitido durante `rescan`, um por chave processada, para a barra
-/// de progresso da interface.
-pub const RESCAN_PROGRESS_EVENT: &str = "rescan://progress";
-
 /// Retratos da varredura da árvore, enquanto ela corre.
 pub const TREE_PROGRESS_EVENT: &str = "tree://progress";
 
@@ -1668,17 +1664,15 @@ pub fn cmd_tree_level(
 
 #[tauri::command]
 pub async fn cmd_rescan(
-    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     host_id: String,
     db: u8,
 ) -> Result<ScanReport> {
-    rescan(&state, &host_id, db, move |progress| {
-        // Um evento perdido só atrasa a barra de progresso; nunca pode
-        // derrubar a varredura que já está em andamento.
-        let _ = app.emit(RESCAN_PROGRESS_EVENT, progress);
-    })
-    .await
+    // Sem evento de andamento, de propósito: o índice de valores corre em
+    // segundo plano depois que a árvore já está na tela, e um "lendo 9 de
+    // 441" ali fazia o aplicativo parecer lento por um trabalho que a
+    // pessoa nem esperava ver.
+    rescan(&state, &host_id, db, |_| {}).await
 }
 
 #[tauri::command]
@@ -3333,7 +3327,6 @@ mod tests {
         for nome in [
             TREE_PROGRESS_EVENT,
             BRANCH_PROGRESS_EVENT,
-            RESCAN_PROGRESS_EVENT,
             APPROVALS_EVENT,
             BULK_SCAN_PROGRESS_EVENT,
             BULK_DELETE_PROGRESS_EVENT,

@@ -246,11 +246,6 @@ export interface ScanTick {
 	total_estimate: number;
 }
 
-export interface ScanProgress {
-	scanned: number;
-	total_estimate: number;
-}
-
 export interface ScanReport {
 	host_id: string;
 	db: number;
@@ -574,7 +569,7 @@ export function onBulkBackupProgress(
 	return listen<number>("bulk://backup-progress", (event) => handler(event.payload));
 }
 
-/** Refaz o índice de busca. Acompanhe o andamento com `onRescanProgress`. */
+/** Refaz o índice de busca. Não emite andamento: corre em segundo plano. */
 export function rescan(hostId: string, db: number): Promise<ScanReport> {
 	return invoke("cmd_rescan", { hostId, db });
 }
@@ -584,15 +579,6 @@ export function scanStatus(
 	db: number,
 ): Promise<ScanReport | null> {
 	return invoke("cmd_scan_status", { hostId, db });
-}
-
-/** Escuta o progresso da varredura. Chame a função devolvida para parar. */
-export function onRescanProgress(
-	handler: (progress: ScanProgress) => void,
-): Promise<UnlistenFn> {
-	return listen<ScanProgress>("rescan://progress", (event) =>
-		handler(event.payload),
-	);
 }
 
 export function readValue(
