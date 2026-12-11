@@ -986,7 +986,7 @@
 			{/each}
 		</nav>
 
-		<div class="conteudo">
+		<div class="conteudo" class:conteudo--valor={aba === "valor"}>
 		{#if aba === "busca"}
 			<SearchPanel
 				hostId={host.id}
@@ -1169,6 +1169,14 @@
 		min-height: 0;
 		padding: 1rem 1.2rem;
 		overflow-y: auto;
+	}
+
+	/* Na aba do valor o painel ocupa a altura que há, e quem rola é a caixa
+	   do valor — nome da chave, Salvar e prazo ficam sempre à vista. A
+	   rolagem daqui continua de reserva para janela baixa demais. */
+	.conteudo--valor {
+		display: flex;
+		flex-direction: column;
 	}
 
 	.aviso {

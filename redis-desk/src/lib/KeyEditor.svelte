@@ -92,6 +92,7 @@
 		<ErroTecnico assunto="erro.aoSalvar" detalhe={erro} />
 	{/if}
 
+	<div class="corpo" class:corpo--texto={view.kind === "string"}>
 	{#if view.kind === "string"}
 		<StringEditor {view} onSubmit={(op) => enviar(op, false)} busy={salvando} />
 	{:else if view.kind === "hash"}
@@ -101,6 +102,7 @@
 	{:else if view.kind === "zset"}
 		<ZSetEditor {view} onSubmit={(op) => enviar(op, false)} busy={salvando} />
 	{/if}
+	</div>
 
 	<div class="comuns">
 		<div class="prazo">
@@ -171,9 +173,28 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.8rem;
+		flex: 1;
+		min-height: 0;
+	}
+
+	/* O valor fica com a altura que sobra e rola por dentro; o prazo e o
+	   "Apagar a chave" embaixo não saem da tela. O piso evita que uma
+	   janela baixa esmague a caixa a nada — aí rola o painel inteiro. */
+	.corpo {
+		flex: 1;
+		min-height: 14rem;
+		overflow: auto;
+	}
+
+	/* A string tem a própria rolagem (a caixa de texto); a de cá sobraria. */
+	.corpo--texto {
+		display: flex;
+		flex-direction: column;
+		overflow: hidden;
 	}
 
 	.comuns {
+		flex: none;
 		display: flex;
 		flex-direction: column;
 		gap: 0.7rem;

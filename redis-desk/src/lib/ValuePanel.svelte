@@ -224,9 +224,12 @@
 		flex-direction: column;
 		gap: 0.8rem;
 		min-width: 0;
+		flex: 1;
+		min-height: 0;
 	}
 
 	header {
+		flex: none;
 		display: flex;
 		flex-direction: column;
 		gap: 0.5rem;
@@ -265,6 +268,7 @@
 	}
 
 	footer {
+		flex: none;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;

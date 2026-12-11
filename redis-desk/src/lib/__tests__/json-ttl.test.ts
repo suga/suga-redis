@@ -259,7 +259,10 @@ test("carregar mais não pode deixar o editor preso na primeira página", async 
 		onWritten: vi.fn(),
 	});
 
-	expect(screen.getByLabelText("Valor")).toHaveValue(inteiro);
+	// Chega inteiro — e, sendo JSON, já formatado como o resto.
+	expect(screen.getByLabelText("Valor")).toHaveValue(
+		JSON.stringify(JSON.parse(inteiro), null, 2),
+	);
 	expect(screen.queryByTestId("json-erro")).not.toBeInTheDocument();
 });
 
@@ -278,27 +281,38 @@ test("JSON inválido avisa, mas não impede editar nem salvar", async () => {
 	expect(screen.getByRole("button", { name: "Salvar" })).toBeEnabled();
 });
 
-test("formatar é só visualização: não muda o que será gravado", async () => {
-	// A pessoa formata para LER um JSON espremido. Se isso contasse como
-	// edição, salvar reescreveria o valor inteiro no servidor só por causa
-	// de espaços em branco — uma mudança que ela não pediu.
-	const user = userEvent.setup();
+test("JSON abre já formatado, e isso não conta como mudança", () => {
+	// Ninguém lê um JSON espremido numa linha. Mas a formatação é para LER:
+	// se contasse como edição, salvar reescreveria o valor inteiro no
+	// servidor só por causa de espaços em branco que ninguém pediu.
 	const espremido = '{"a":1,"b":[2,3]}';
 	montar(view({ value: { kind: "string", data: texto(espremido) } }));
 
-	await user.click(screen.getByRole("button", { name: "Formatar JSON" }));
-
-	const campo = screen.getByLabelText("Valor");
-	expect(campo).toHaveValue(JSON.stringify(JSON.parse(espremido), null, 2));
+	expect(screen.getByLabelText("Valor")).toHaveValue(
+		JSON.stringify(JSON.parse(espremido), null, 2),
+	);
+	expect(screen.queryByRole("button", { name: "Formatar JSON" })).toBeNull();
 	expect(screen.getByRole("button", { name: "Salvar" })).toBeDisabled();
 });
 
-test("editar depois de formatar volta a valer como mudança", async () => {
+test("editar o JSON formatado volta a valer como mudança", async () => {
 	const user = userEvent.setup();
 	montar(view({ value: { kind: "string", data: texto('{"a":1}') } }));
 
-	await user.click(screen.getByRole("button", { name: "Formatar JSON" }));
 	await user.type(screen.getByLabelText("Valor"), " ");
 
 	expect(screen.getByRole("button", { name: "Salvar" })).toBeEnabled();
+});
+
+test("formatar não mexe em número nenhum: id de 64 bits sai como entrou", () => {
+	// `JSON.stringify(JSON.parse(x))` arredonda inteiros acima de 2^53 e
+	// troca `1.0` por `1`. Com o valor abrindo formatado, quem editasse um
+	// campo e salvasse gravaria esses outros números junto, sem ver.
+	const bruto = '{"id":9007199254740993,"preco":1.0,"nome":"Jos\\u00e9"}';
+	montar(view({ value: { kind: "string", data: texto(bruto) } }));
+
+	const campo = screen.getByLabelText("Valor");
+	expect(campo).toHaveValue(
+		'{\n  "id": 9007199254740993,\n  "preco": 1.0,\n  "nome": "Jos\\u00e9"\n}',
+	);
 });

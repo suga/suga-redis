@@ -214,12 +214,68 @@ export function validarJson(texto: string): string | null {
 	}
 }
 
-/** O mesmo JSON, indentado. Devolve `null` se não der para interpretar. */
+/**
+ * O mesmo JSON, indentado. Devolve `null` se não der para interpretar.
+ *
+ * Mexe SÓ no espaço em branco fora das strings: cada número, string e
+ * escape sai byte a byte como entrou. `JSON.stringify(JSON.parse(x))`
+ * não serve — arredonda inteiros acima de 2^53 (ids de 64 bits viram
+ * outro número), troca `1.0` por `1` e desfaz `é`. Como o editor
+ * abre o valor já formatado, quem editasse um campo e salvasse gravaria
+ * esses outros números junto, sem ver.
+ */
 export function formatarJson(texto: string): string | null {
 	if (!pareceJson(texto)) return null;
 	try {
-		return JSON.stringify(JSON.parse(texto), null, 2);
+		// Só o veredito: quem decide se é JSON continua sendo o `JSON.parse`.
+		JSON.parse(texto);
 	} catch {
 		return null;
 	}
+
+	const IND = "  ";
+	let saida = "";
+	let nivel = 0;
+	let i = 0;
+	const quebra = () => `\n${IND.repeat(nivel)}`;
+
+	while (i < texto.length) {
+		const c = texto[i];
+		if (c === '"') {
+			// A string inteira, escapes incluídos, sem tocar em nada.
+			let j = i + 1;
+			while (j < texto.length && texto[j] !== '"') j += texto[j] === "\\" ? 2 : 1;
+			saida += texto.slice(i, j + 1);
+			i = j + 1;
+			continue;
+		}
+		if (c === " " || c === "\n" || c === "\r" || c === "\t") {
+			i++;
+			continue;
+		}
+		if (c === "{" || c === "[") {
+			// Vazio fica numa linha só: `{}` e `[]`, como o `stringify` faz.
+			let j = i + 1;
+			while (j < texto.length && /\s/.test(texto[j])) j++;
+			const fecha = c === "{" ? "}" : "]";
+			if (texto[j] === fecha) {
+				saida += c + fecha;
+				i = j + 1;
+				continue;
+			}
+			nivel++;
+			saida += c + quebra();
+		} else if (c === "}" || c === "]") {
+			nivel--;
+			saida += quebra() + c;
+		} else if (c === ",") {
+			saida += "," + quebra();
+		} else if (c === ":") {
+			saida += ": ";
+		} else {
+			saida += c;
+		}
+		i++;
+	}
+	return saida;
 }

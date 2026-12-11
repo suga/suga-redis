@@ -52,9 +52,26 @@
 	/** O texto que o servidor entregou nesta leitura. */
 	let servidor = $derived(dado?.text ?? "");
 
-	let texto = $state(
-		untrack(() => (view.value.kind === "string" ? (view.value.data.text ?? "") : "")),
+	/**
+	 * JSON abre JÁ indentado: ninguém lê um valor espremido numa linha, e
+	 * esperar o clique em "Formatar JSON" era trabalho para toda chave.
+	 *
+	 * Continua sendo VISUALIZAÇÃO (ver `formatado` abaixo): enquanto o campo
+	 * for exatamente o indentado, salvar grava o original. Valor cortado
+	 * não se formata — o começo de um JSON grande nunca fecha.
+	 */
+	function apresentar(bruto: string, cortadoAgora: boolean) {
+		const indentado = cortadoAgora ? null : formatarJson(bruto);
+		return indentado !== null && indentado !== bruto
+			? { texto: indentado, formatado: { de: bruto, para: indentado } }
+			: { texto: bruto, formatado: null };
+	}
+
+	const inicial = untrack(() =>
+		apresentar(view.value.kind === "string" ? (view.value.data.text ?? "") : "", view.truncated),
 	);
+
+	let texto = $state(inicial.texto);
 
 	/** Em cima de qual texto do servidor o campo foi montado. */
 	let base = $state(
@@ -84,8 +101,13 @@
 		const cortadoAgora = view.truncated;
 		untrack(() => {
 			if (entregue === base) return;
-			if (texto === base) {
-				texto = entregue;
+			// Intocado é também "ainda o indentado que nós mesmos pusemos".
+			const intocado =
+				texto === base || (formatado !== null && formatado.de === base && texto === formatado.para);
+			if (intocado) {
+				const novo = apresentar(entregue, cortadoAgora);
+				texto = novo.texto;
+				formatado = novo.formatado;
 				baseCortada = cortadoAgora;
 			}
 			base = entregue;
@@ -122,7 +144,7 @@
 	 * original. Qualquer tecla a mais rompe a igualdade e o que está na
 	 * tela volta a ser o que vale.
 	 */
-	let formatado = $state<{ de: string; para: string } | null>(null);
+	let formatado = $state<{ de: string; para: string } | null>(inicial.formatado);
 
 	let aSalvar = $derived(formatado && texto === formatado.para ? formatado.de : texto);
 	let mudou = $derived(aSalvar !== servidor);
@@ -219,6 +241,8 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.25rem;
+		flex: 1;
+		min-height: 0;
 	}
 
 	label {
@@ -226,9 +250,13 @@
 		font-size: 0.9rem;
 	}
 
+	/* Ocupa a altura que o painel der; o texto rola dentro da caixa. */
 	.campo {
 		position: relative;
 		display: grid;
+		grid-template-rows: minmax(0, 1fr);
+		flex: 1;
+		min-height: 0;
 	}
 
 	/*
@@ -263,8 +291,10 @@
 	.campo textarea {
 		background: transparent;
 		color: var(--text);
-		resize: vertical;
-		min-height: 12rem;
+		/* Sem alça: a altura agora vem do painel, e puxar a caixa só
+		   empurraria o prazo e o Salvar para fora da tela de novo. */
+		resize: none;
+		min-height: 8rem;
 	}
 
 	/* Com a camada de cor atrás, o texto do textarea some e fica só o

@@ -139,7 +139,9 @@ test("o editor de string e a validação de JSON falam inglês", async () => {
 		},
 	});
 
-	expect(screen.getByRole("button", { name: "Format JSON" })).toBeInTheDocument();
+	// O JSON abre já formatado, então o botão de formatar não aparece; o
+	// rótulo do campo é o texto de tela que sobra para conferir.
+	expect(screen.getByLabelText("Value")).toBeInTheDocument();
 	expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
 	// A mensagem do validador é texto de tela como qualquer outro.
 	expect(validarJson('{"a": 1,}')).toBe("Invalid JSON at line 1, column 9.");
