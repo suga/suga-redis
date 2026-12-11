@@ -14,7 +14,6 @@ vi.mock("$lib/api", async (importOriginal) => ({
 	isApiError: (err: unknown) =>
 		typeof err === "object" && err !== null && "kind" in err && "message" in err,
 	listDbs: vi.fn(async () => []),
-	onRescanProgress: vi.fn(async () => () => {}),
 	onTreeProgress: vi.fn(async () => () => {}),
 	scanTree: vi.fn(async () => undefined),
 	rescan: vi.fn(),
@@ -238,25 +237,22 @@ test("Varrer de novo: trocar de banco antes do rescan voltar não deixa o result
 	render(Workspace, { props: { host: host(), falhaConexao: null } });
 	await waitFor(() => expect(screen.getByText(/nunca varrido/)).toBeInTheDocument());
 
-	// Clica em "Varrer de novo" no banco 0 (o aberto) — o `rescan` fica
-	// pendurado, controlado por este teste.
+	// Clica em "Varrer de novo" no banco 0 (o aberto). A árvore volta na
+	// hora; o `rescan` fica pendurado, controlado por este teste.
 	await fireEvent.click(screen.getByRole("button", { name: "Varrer de novo" }));
 	await waitFor(() => expect(varredura).toHaveBeenCalledTimes(1));
+	await waitFor(() => expect(screen.getByText(/atualizando/)).toBeInTheDocument());
 
-	// Uma pessoa de verdade não consegue mais fazer esta troca por aqui — o
-	// seletor desliga junto com `varrendo` — mas o teste dispara o evento
-	// direto no elemento mesmo assim, como defesa a mais: se o valor mudar
-	// por qualquer outro caminho, `geracaoIndice` ainda tem que impedir que
-	// a resposta do banco abandonado aterrisse em `relatorio`/`erro`.
+	// O índice corre em segundo plano: o seletor segue livre, e a pessoa
+	// troca de banco com ele ainda em voo.
 	const seletor = screen.getByRole("combobox") as HTMLSelectElement;
 	await waitFor(() => expect(seletor.querySelectorAll("option")).toHaveLength(2));
-	expect(seletor).toBeDisabled();
+	expect(seletor).toBeEnabled();
 	await fireEvent.change(seletor, { target: { value: "1" } });
-	// `progresso` e `varrendo` não carregam geração nenhuma — não há como
-	// filtrá-los pelo banco, por isso a linha segue dizendo "Varrendo…" até
-	// o `rescan` abandonado liberar o `finally`. É exatamente por isso que
-	// a correção de verdade é desligar o seletor, não alargar a guarda.
-	await waitFor(() => expect(screen.getByText(/Varrendo/)).toBeInTheDocument());
+
+	// O banco novo não herda o "atualizando…" do anterior.
+	await waitFor(() => expect(screen.getByText(/nunca varrido/)).toBeInTheDocument());
+	expect(screen.queryByText(/atualizando/)).not.toBeInTheDocument();
 
 	// Só agora o `rescan` do banco 0, já abandonado, responde — com um
 	// relatório que não é mais sobre o banco aberto.
@@ -267,7 +263,7 @@ test("Varrer de novo: trocar de banco antes do rescan voltar não deixa o result
 		finished_at: Date.now(),
 		duration_ms: 1,
 	});
-	await waitFor(() => expect(screen.getByText(/nunca varrido/)).toBeInTheDocument());
+	await new Promise((resolver) => setTimeout(resolver, 0));
 
 	// O banco 1 continua mostrando a resposta que já tinha — nada do
 	// `rescan` atrasado do banco 0 pode ter aterrissado em cima dela.
@@ -275,7 +271,7 @@ test("Varrer de novo: trocar de banco antes do rescan voltar não deixa o result
 	expect(screen.queryByTestId("erro-indice")).not.toBeInTheDocument();
 });
 
-test("o seletor de banco desliga durante a varredura manual e volta a ligar depois", async () => {
+test("Varrer de novo: o índice corre em segundo plano, sem contagem e sem travar o seletor", async () => {
 	bancos.mockImplementation(async () => [
 		[0, 10],
 		[1, 20],
@@ -295,15 +291,16 @@ test("o seletor de banco desliga durante a varredura manual e volta a ligar depo
 	await waitFor(() => expect(screen.getByText(/nunca varrido/)).toBeInTheDocument());
 
 	const seletor = screen.getByRole("combobox") as HTMLSelectElement;
+	const botao = screen.getByRole("button", { name: "Varrer de novo" });
+	await fireEvent.click(botao);
+
+	// Árvore já relida, índice em voo: a linha diz só "atualizando…" —
+	// nada de "Varrendo 9 de 441", que fazia o aplicativo parecer lento.
+	await waitFor(() => expect(screen.getByText(/atualizando/)).toBeInTheDocument());
+	expect(screen.queryByText(/ de \d/)).not.toBeInTheDocument();
 	expect(seletor).toBeEnabled();
-
-	await fireEvent.click(screen.getByRole("button", { name: "Varrer de novo" }));
-
-	// Com o `rescan` ainda em voo, trocar de banco por aqui não é mais
-	// possível — a classe inteira de resposta atrasada sem geração
-	// (`progresso`, `varrendo`) fica fechada por não haver como abrir o
-	// seletor para chegar nela.
-	await waitFor(() => expect(seletor).toBeDisabled());
+	// O botão segura o segundo clique até o índice voltar.
+	expect(botao).toBeDisabled();
 
 	resolve({
 		host_id: "h1",
@@ -313,7 +310,8 @@ test("o seletor de banco desliga durante a varredura manual e volta a ligar depo
 		duration_ms: 1,
 	});
 
-	await waitFor(() => expect(seletor).toBeEnabled());
+	await waitFor(() => expect(screen.queryByText(/atualizando/)).not.toBeInTheDocument());
+	expect(botao).toBeEnabled();
 });
 
 test("o seletor de banco continua utilizável durante a varredura automática", async () => {

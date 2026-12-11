@@ -18,7 +18,6 @@ vi.mock("$lib/api", async (importOriginal) => ({
 	isApiError: (err: unknown) =>
 		typeof err === "object" && err !== null && "kind" in err && "message" in err,
 	listDbs: vi.fn(async () => []),
-	onRescanProgress: vi.fn(async () => () => {}),
 	onTreeProgress: vi.fn(async () => () => {}),
 	scanTree: vi.fn(async () => undefined),
 	rescan: vi.fn(),

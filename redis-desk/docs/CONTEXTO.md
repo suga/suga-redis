@@ -379,6 +379,17 @@ texto. O validador em `src/lib/json.ts` usa o `JSON.parse` só para o
 A varredura de nomes faz **11 idas e voltas** para 50 mil chaves (eram 350,
 quando metadados inúteis eram coletados junto).
 
+O **índice de valores** (`rescan`) é outra conta: ele lê o valor de cada
+chave, com 4–5 idas e voltas em sequência por chave. Lido uma chave de cada
+vez, num host remoto de ~30 ms, 441 chaves levavam mais de um minuto com o
+servidor ocioso. Hoje ele lê até `READ_CONCURRENCY` (32) chaves ao mesmo
+tempo pela mesma `MultiplexedConnection`, preservando a ordem do `SCAN`
+(`buffered`, não `buffer_unordered`). E, no "Varrer de novo", ele corre
+**depois** da árvore e **em segundo plano**: a linha só diz "atualizando…",
+sem contagem, e o seletor de banco não trava. É a exceção deliberada à regra
+de que operação longa mostra número — esta não é algo por que a pessoa
+esteja esperando, e o "Varrendo 9 de 441" fazia o aplicativo parecer lento.
+
 ---
 
 ## Onde está incompleto

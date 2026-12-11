@@ -15,7 +15,7 @@
 	import UpdateBanner from "$lib/UpdateBanner.svelte";
 	import Workspace from "$lib/Workspace.svelte";
 	import { getVersion } from "@tauri-apps/api/app";
-	import { procurar, type Achado } from "$lib/atualizacao";
+	import { INTERVALO_DE_BUSCA_MS, oferecer, procurar, type Achado } from "$lib/atualizacao";
 	import {
 		errorMessage,
 		listHosts,
@@ -103,15 +103,26 @@
 
 	let atualizacao = $state<Achado | null>(null);
 	let versaoAtual = $state("");
+	/**
+	 * A versão que a pessoa recusou nesta sessão. Só em memória, de
+	 * propósito: a próxima abertura do app pergunta de novo.
+	 */
+	let recusada: string | null = null;
 
-	// Uma vez, ao abrir. Não há relógio refazendo a pergunta: quem deixa o
-	// app aberto o dia inteiro não precisa ser lembrado de hora em hora, e
-	// a próxima abertura pergunta de novo de graça.
-	onMount(async () => {
-		const achado = await procurar();
+	async function buscarAtualizacao() {
+		const achado = oferecer(await procurar(), { naTela: atualizacao, recusada });
 		if (!achado) return;
 		versaoAtual = await getVersion();
 		atualizacao = achado;
+	}
+
+	// Ao abrir e, com o app aberto, de hora em hora — quem não fecha o
+	// programa por dias também fica sabendo. Só AVISA: instalar continua
+	// sendo escolha da pessoa (ver `atualizacao.ts`).
+	onMount(() => {
+		buscarAtualizacao();
+		const relogio = setInterval(buscarAtualizacao, INTERVALO_DE_BUSCA_MS);
+		return () => clearInterval(relogio);
 	});
 
 	function salvou(hostId: string) {
@@ -211,7 +222,10 @@
 	<UpdateBanner
 		achado={atualizacao}
 		atual={versaoAtual}
-		onDispensar={() => (atualizacao = null)}
+		onDispensar={() => {
+			recusada = atualizacao?.versao ?? null;
+			atualizacao = null;
+		}}
 	/>
 {/if}
 

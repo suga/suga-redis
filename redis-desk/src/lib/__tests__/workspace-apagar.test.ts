@@ -24,7 +24,6 @@ vi.mock("$lib/api", async (importOriginal) => {
 	return {
 		...real,
 		listDbs: vi.fn(async () => [] as [number, number][]),
-		onRescanProgress: vi.fn(async () => () => {}),
 		onTreeProgress: vi.fn(async () => () => {}),
 		onBulkScanProgress: vi.fn(async () => () => {}),
 		onBulkDeleteProgress: vi.fn(async () => () => {}),

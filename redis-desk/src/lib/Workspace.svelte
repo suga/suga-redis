@@ -30,7 +30,6 @@
 		onBulkBackupProgress,
 		onBulkDeleteProgress,
 		onBulkScanProgress,
-		onRescanProgress,
 		onTreeProgress,
 		scanTree,
 		rescan,
@@ -41,7 +40,6 @@
 		type BackupRequest,
 		type EnumerationHandle,
 		type Host,
-		type ScanProgress,
 		type Branch,
 		type ScanSnapshot,
 		type ScanReport,
@@ -135,14 +133,20 @@
 	 * Sem isto, o seletor ficava pelado nos dois casos.
 	 */
 	let erroBancos = $state("");
-	let progresso = $state<ScanProgress | null>(null);
 	/** Andamento da varredura que monta a árvore. */
 	let lendo = $state<ScanSnapshot | null>(null);
 	/** Os prefixos de primeiro nível, crescendo a cada retrato. */
 	let raiz = $state<Branch[]>([]);
 	/** Sobe a cada retrato: é o que manda a árvore reler os galhos abertos. */
 	let versaoArvore = $state(0);
+	/** "Varrer de novo" está relendo a ÁRVORE — a parte que a pessoa espera. */
 	let varrendo = $state(false);
+	/**
+	 * O índice de valores está sendo refeito em segundo plano, depois da
+	 * árvore. Não trava nada e não mostra contagem: só troca a linha do
+	 * índice por "atualizando…" até o relatório novo chegar.
+	 */
+	let atualizandoIndice = $state(false);
 	let erro = $state("");
 	let criando = $state(false);
 	/** Escrita de chave única recusada em produção, esperando confirmação. */
@@ -262,7 +266,6 @@
 	] as const satisfies { id: Aba; chave: Parameters<typeof t>[0] }[];
 
 	onMount(() => {
-		const pararVarredura = onRescanProgress((p) => (progresso = p));
 		const pararLeitura = onTreeProgress((retrato) => {
 			// O evento é global e a varredura do Rust não morre com a tela:
 			// desconectar um host no meio da varredura dele e abrir outro
@@ -297,7 +300,6 @@
 		});
 
 		return () => {
-			pararVarredura.then((fn) => fn());
 			pararLeitura.then((fn) => fn());
 			pararVarreduraEmMassa.then((fn) => fn());
 			pararExclusao.then((fn) => fn());
@@ -332,6 +334,11 @@
 		avisoApagar = "";
 		relatorio = null;
 		perguntandoIndice = true;
+		// Um "Varrer de novo" do banco anterior pode estar em voo: a geração
+		// abaixo descarta o resultado dele, e estas duas bandeiras — que não
+		// carregam geração — voltam ao repouso aqui, no banco novo.
+		varrendo = false;
+		atualizandoIndice = false;
 		selecionada = null;
 		raiz = [];
 		lendo = { scanned: 0, total_estimate: 0, root: [], done: false };
@@ -395,6 +402,8 @@
 			perguntandoIndice = false;
 			geracaoIndice += 1; // descarta qualquer pergunta de índice em voo
 			geracaoArvore += 1; // e qualquer varredura que ainda esteja correndo
+			varrendo = false;
+			atualizandoIndice = false;
 			selecionada = null;
 			raiz = [];
 			lendo = null;
@@ -420,7 +429,7 @@
 
 	async function varrer() {
 		varrendo = true;
-		progresso = null;
+		atualizandoIndice = false;
 		erro = "";
 		// Simétrico ao `erro` acima: sem isto, um "não foi possível
 		// perguntar" de antes do clique sobrevivia debaixo de uma linha que
@@ -432,37 +441,46 @@
 		perguntandoIndice = false;
 		const minhaGeracao = ++geracaoIndice;
 		const minhaVarredura = ++geracaoArvore;
-		try {
-			// Primeiro a ÁRVORE, depois o índice.
-			//
-			// Quem clica aqui quer ver o que mudou no banco — chaves novas,
-			// chaves que sumiram — e isso é a varredura de nomes, não o
-			// índice de valores. É ela também que alimenta a barra de
-			// progresso (`lendo`, por `onTreeProgress`), a mesma que
-			// aparece ao abrir um banco; o índice segue mostrando a própria
-			// contagem na linha de cima.
-			lendo = { scanned: 0, total_estimate: 0, root: [], done: false };
-			await scanTree(host.id, db);
-			if (minhaVarredura !== geracaoArvore) return;
-			// Os galhos abertos releem da trie recém-refeita.
-			versaoArvore += 1;
 
+		// Primeiro a ÁRVORE, e só ela é esperada.
+		//
+		// Quem clica aqui quer ver o que mudou no banco — chaves novas,
+		// chaves que sumiram — e isso é a varredura de nomes, não o índice
+		// de valores. É ela que alimenta a barra de progresso (`lendo`, por
+		// `onTreeProgress`), a mesma que aparece ao abrir um banco.
+		lendo = { scanned: 0, total_estimate: 0, root: [], done: false };
+		try {
+			await scanTree(host.id, db);
+		} catch (err) {
+			if (minhaVarredura !== geracaoArvore) return;
+			erro = errorMessage(err);
+			return;
+		} finally {
+			if (minhaVarredura === geracaoArvore) {
+				lendo = null;
+				varrendo = false;
+			}
+		}
+		if (minhaVarredura !== geracaoArvore) return;
+		// Os galhos abertos releem da trie recém-refeita.
+		versaoArvore += 1;
+
+		// Depois, o índice de valores — em SEGUNDO PLANO e sem contagem.
+		// Ele lê o valor de cada chave, é o trecho demorado, e a pessoa não
+		// estava esperando por ele: mostrar "lendo 9 de 441" fazia o
+		// aplicativo parecer lento justamente quando a árvore já estava em
+		// dia. O seletor de banco segue livre; trocar de banco sobe
+		// `geracaoIndice`, e o resultado deste `rescan` deixa de aterrissar.
+		atualizandoIndice = true;
+		try {
 			const novoRelatorio = await rescan(host.id, db);
-			// O seletor desliga durante a varredura (ver a nota de design
-			// logo acima do markup), mas o estado da tela ainda pode mudar
-			// por outros caminhos enquanto isto corre — uma falha de
-			// conexão sabida, por exemplo, que sobe `geracaoIndice`. Este
-			// resultado, de uma pergunta que já não é a atual, não pode
-			// aterrissar.
 			if (minhaGeracao !== geracaoIndice) return;
 			relatorio = novoRelatorio;
 		} catch (err) {
 			if (minhaGeracao !== geracaoIndice) return;
 			erro = errorMessage(err);
 		} finally {
-			if (minhaVarredura === geracaoArvore) lendo = null;
-			varrendo = false;
-			progresso = null;
+			if (minhaGeracao === geracaoIndice) atualizandoIndice = false;
 		}
 	}
 
@@ -836,25 +854,20 @@
 	<div class="coluna">
 		<div class="controles">
 			<!--
-				Nota de design: o seletor desliga enquanto a varredura MANUAL
-				corre (`varrendo`), e só ela. `progresso` (do evento global
-				`onRescanProgress`, sem `host_id`/`db` no payload) e o próprio
-				`varrendo` não carregam geração nenhuma — não dá para
-				descartar uma resposta atrasada que não se sabe de qual banco
-				é, e ali a pessoa escolheu esperar ao clicar em "Varrer de
-				novo". A varredura AUTOMÁTICA, que parte sozinha a cada troca
-				de banco, NÃO desliga o seletor: ela é a primeira coisa que
-				acontece num banco recém-aberto e, num banco de milhões de
-				chaves, congelaria o controle por quase um minuto sem
-				ninguém ter pedido nada. O que ela pode deixar correndo —
-				a pergunta de índice do `scanStatus` e a varredura da árvore
-				— está protegido por `geracaoIndice` e `geracaoArvore`, que
-				comparam a geração da resposta contra a atual antes de
-				escrever qualquer coisa na tela.
+				Nota de design: o seletor de banco NUNCA desliga. Tudo o que
+				uma varredura pode deixar correndo — a pergunta de índice do
+				`scanStatus`, a árvore e o `rescan` do "Varrer de novo" — está
+				protegido por `geracaoIndice` e `geracaoArvore`, que comparam
+				a geração da resposta contra a atual antes de escrever
+				qualquer coisa na tela; `varrendo` e `atualizandoIndice`, que
+				não carregam geração, voltam ao repouso no `abrirBanco`. Num
+				banco de milhões de chaves a árvore leva quase um minuto, e
+				prender o controle nesse tempo seria o aplicativo decidir pela
+				pessoa que ela não pode mudar de ideia.
 			-->
 			<label class="banco">
 				<span>{t("campo.banco")}</span>
-				<select bind:value={db} disabled={varrendo}>
+				<select bind:value={db}>
 					{#if bancos.length === 0}
 						<option value={db}>{db}</option>
 					{:else}
@@ -880,13 +893,10 @@
 
 			<div class="varredura">
 				<span class="idade">
-					{#if varrendo && progresso}
-						{t("varredura.andamento", {
-							lidas: numero(progresso.scanned),
-							total: numero(progresso.total_estimate),
-						})}
-					{:else if varrendo}
+					{#if varrendo}
 						{t("varredura.semTotal")}
+					{:else if atualizandoIndice}
+						{t("indice.atualizando")}
 					{:else if relatorio}
 						{t("indice.idade", {
 							quando: haQuantoTempo(
@@ -901,7 +911,7 @@
 						{t("indice.nunca")}
 					{/if}
 				</span>
-				<button onclick={varrer} disabled={varrendo}>{t("acao.varrerDeNovo")}</button>
+				<button onclick={varrer} disabled={varrendo || atualizandoIndice}>{t("acao.varrerDeNovo")}</button>
 			</div>
 			{#if erroIndice}
 				<ErroTecnico assunto="erro.aoLerIndice" detalhe={erroIndice} testid="erro-indice" />
