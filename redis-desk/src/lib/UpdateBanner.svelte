@@ -7,8 +7,10 @@
 	 * interrompido por uma caixa que toma a tela e o foco. Daqui ele espera:
 	 * atualizar é escolha, e "depois" é uma resposta legítima.
 	 *
-	 * Some de vez quando a pessoa dispensa — voltar a perguntar na mesma
-	 * sessão seria insistência, não aviso.
+	 * Some quando a pessoa dispensa, e aquela versão não volta nesta
+	 * sessão — perguntar de hora em hora a mesma coisa seria insistência.
+	 * Uma versão mais nova, ou a próxima abertura do app, perguntam de novo
+	 * (ver `oferecer` em `atualizacao.ts`).
 	 */
 	import { instalar, tamanho, type Achado, type Progresso } from "$lib/atualizacao";
 	import { t } from "$lib/i18n.svelte";

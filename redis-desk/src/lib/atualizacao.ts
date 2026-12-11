@@ -73,6 +73,34 @@ export async function procurar(deps: Deps = PADRAO): Promise<Achado | null> {
 }
 
 /**
+ * De quanto em quanto tempo o app, aberto, pergunta de novo ao GitHub.
+ *
+ * Uma hora: quem deixa o programa aberto por dias também fica sabendo da
+ * versão nova, sem que a pergunta vire tráfego de fundo constante.
+ */
+export const INTERVALO_DE_BUSCA_MS = 60 * 60 * 1000;
+
+/**
+ * Decide se o que a busca achou vira aviso na tela.
+ *
+ * - Com um aviso já na tela, nada muda: trocar o pacote debaixo de quem
+ *   pode estar no meio do download quebraria a instalação.
+ * - A versão que a pessoa recusou NESTA sessão não volta: perguntar de
+ *   hora em hora a mesma coisa seria insistência. Uma versão diferente
+ *   volta — o plugin só devolve versão mais nova que a instalada, e as
+ *   releases só andam para frente, então diferente da recusada é mais nova.
+ * - A recusa vive só na memória: fechar e abrir o app pergunta de novo.
+ */
+export function oferecer(
+	achado: Achado | null,
+	estado: { naTela: Achado | null; recusada: string | null },
+): Achado | null {
+	if (!achado || estado.naTela) return null;
+	if (achado.versao === estado.recusada) return null;
+	return achado;
+}
+
+/**
  * A fração já baixada, de 0 a 1 — ou `null` quando não dá para saber.
  *
  * Nem todo servidor manda `Content-Length`, e sem ele não existe

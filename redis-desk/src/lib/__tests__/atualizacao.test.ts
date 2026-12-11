@@ -4,8 +4,10 @@ vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn() }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn() }));
 
 import {
+	INTERVALO_DE_BUSCA_MS,
 	fracao,
 	instalar,
+	oferecer,
 	procurar,
 	tamanho,
 	type Deps,
@@ -107,4 +109,36 @@ test("o app reabre sozinho depois de instalar", async () => {
 test("o tamanho é legível em qualquer escala", () => {
 	expect(tamanho(7_340_032)).toBe("7.0 MB");
 	expect(tamanho(204_800)).toBe("200 KB");
+});
+
+function achado(versao: string) {
+	return { versao, notas: "", pacote: pacote({ version: versao }) };
+}
+
+test("a busca com o app aberto é de hora em hora", () => {
+	expect(INTERVALO_DE_BUSCA_MS).toBe(60 * 60 * 1000);
+});
+
+test("sem versão nova, nada a oferecer", () => {
+	expect(oferecer(null, { naTela: null, recusada: null })).toBeNull();
+});
+
+test("versão nova sem recusa vira aviso", () => {
+	const novo = achado("0.4.0");
+	expect(oferecer(novo, { naTela: null, recusada: null })).toBe(novo);
+});
+
+test("a versão recusada nesta sessão não volta na busca de hora em hora", () => {
+	expect(oferecer(achado("0.4.0"), { naTela: null, recusada: "0.4.0" })).toBeNull();
+});
+
+test("uma versão mais nova que a recusada volta a ser oferecida", () => {
+	const maisNova = achado("0.5.0");
+	expect(oferecer(maisNova, { naTela: null, recusada: "0.4.0" })).toBe(maisNova);
+});
+
+test("com um aviso já na tela, a busca não troca o pacote no meio do download", () => {
+	expect(
+		oferecer(achado("0.5.0"), { naTela: achado("0.4.0"), recusada: null }),
+	).toBeNull();
 });
