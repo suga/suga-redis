@@ -2175,6 +2175,7 @@ mod tests {
         let host = test_host();
         let mut conn = pool.get(&host, host.db, None).await.unwrap();
         let key = "history_rs_test:rollback_already_expired";
+        const TTL_DO_TESTE_MS: u64 = 2_000;
 
         let _: () = redis::cmd("SET")
             .arg(key)
@@ -2184,7 +2185,12 @@ mod tests {
             .unwrap();
         let _: () = redis::cmd("PEXPIRE")
             .arg(key)
-            .arg(300)
+            // Folga de propósito. Com 300 ms, uma máquina de CI lenta
+            // levava mais que isso entre o `PEXPIRE` e a cópia de
+            // `write_with_backup`: o próprio Redis apagava a chave antes, a
+            // cópia registrava "ausente", e a volta atrás restaurava essa
+            // ausência com `Ok` — o teste falhava sem defeito nenhum.
+            .arg(TTL_DO_TESTE_MS)
             .query_async(&mut conn)
             .await
             .unwrap();
@@ -2206,10 +2212,10 @@ mod tests {
         // A escrita rastreada (`DeleteKey`) já apagou a chave antes deste
         // sleep — não é o próprio Redis que a expira aqui, já não há nada
         // para expirar. O sleep só empurra o relógio de parede para além do
-        // `expires_at_ms` (300ms) guardado no backup, para exercitar a
+        // `expires_at_ms` (`TTL_DO_TESTE_MS`) guardado no backup, para exercitar a
         // checagem `expires_at_ms <= now` de `restore_value` isoladamente,
         // sem depender do mecanismo de expiração do Redis.
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(TTL_DO_TESTE_MS + 500)).await;
 
         let result = history.rollback(&pool, &host, None, id).await;
 
