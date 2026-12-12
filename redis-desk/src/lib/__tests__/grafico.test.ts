@@ -81,3 +81,26 @@ test("área empilhada soma as séries", () => {
 	const areas = container.querySelectorAll("path[data-area]");
 	expect(areas).toHaveLength(2);
 });
+
+test("sem zero na base, uma variação pequena num número grande aparece", () => {
+	const { container } = montar({
+		tempos: [0, 2000, 4000],
+		series: [{ rotulo: "chaves", valores: [7_214_000, 7_214_500, 7_214_100], tom: "acao" }],
+		zeroNaBase: false,
+	});
+	const d = container.querySelector('path[data-serie="0"]')!.getAttribute("d")!;
+	const ys = [...d.matchAll(/,([\d.]+)/g)].map((m) => Number(m[1]));
+	// Do menor ao maior: o ponto mais alto encosta no topo, o mais baixo na base.
+	expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(50);
+});
+
+test("sem zero na base, uma série constante fica no meio, não no teto", () => {
+	const { container } = montar({
+		tempos: [0, 2000],
+		series: [{ rotulo: "chaves", valores: [5, 5], tom: "acao" }],
+		zeroNaBase: false,
+	});
+	const d = container.querySelector('path[data-serie="0"]')!.getAttribute("d")!;
+	const ys = [...d.matchAll(/,([\d.]+)/g)].map((m) => Number(m[1]));
+	expect(ys.every((y) => y > 10 && y < 90)).toBe(true);
+});

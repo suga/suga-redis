@@ -119,6 +119,7 @@ export const ptBR = {
 	"metricas.avisoFragmentacao": "Fragmentação alta: o processo ocupa bem mais memória do sistema do que os dados pedem.",
 	"metricas.bancos": "Chaves por banco",
 	"metricas.comPrazo": "{pct}% com prazo",
+	"metricas.comPrazoNaoInforma": "com prazo: este servidor não informa",
 	"metricas.lentos": "Comandos lentos",
 	"metricas.semLentos": "Nenhum comando lento registrado.",
 	"arvore.escolhaChave": "Escolha uma chave na árvore.",

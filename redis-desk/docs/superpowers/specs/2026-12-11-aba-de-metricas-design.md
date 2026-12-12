@@ -220,13 +220,15 @@ a área de valor for larga, uma quando estreita. Cores pelos tokens do tema;
 nenhum vermelho de `--prod` (despejo e fragmentação usam o tom de aviso que
 o app já tem).
 
-## Pergunta em aberto
+## Pergunta respondida (2026-12-11)
 
-**O que o Valkey serverless devolve de verdade.** Ninguém capturou ainda um
-`INFO everything` desse host, nem duas leituras seguidas. O desenho acima
-já se defende (descarte por `run_id`, blocos "não informa"), mas a primeira
-leitura real decide quanto da aba sobra nesse host. A validar no começo da
-construção.
+**O que o Valkey serverless devolve de verdade:** só a versão e o papel. O
+`INFO` (e `INFO everything`) volta com a seção Server mínima; pedir seção
+por seção volta vazio (relato na comunidade da AWS, e bate com a leitura
+real). As métricas desse produto ficam no CloudWatch. A aba entra em
+**modo limitado**: um aviso único no lugar dos blocos vazios, e o que dá
+para medir do cliente — chaves no banco ao longo do tempo (`DBSIZE`) e a
+latência de cada leitura —, que também aparecem para servidores completos.
 
 ## O que fica com o construtor
 

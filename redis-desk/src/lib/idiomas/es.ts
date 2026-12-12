@@ -121,6 +121,7 @@ export const es: Catalogo = {
 	"metricas.avisoFragmentacao": "Fragmentación alta: el proceso ocupa mucha más memoria del sistema de la que piden los datos.",
 	"metricas.bancos": "Claves por base",
 	"metricas.comPrazo": "{pct}% con vencimiento",
+	"metricas.comPrazoNaoInforma": "con vencimiento: este servidor no lo informa",
 	"metricas.lentos": "Comandos lentos",
 	"metricas.semLentos": "Ningún comando lento registrado.",
 	"arvore.escolhaChave": "Elige una clave en el árbol.",

@@ -304,7 +304,8 @@
 				titulo={t("metricas.graficoChaves")}
 				{tempos}
 				series={[{ rotulo: t("metricas.chaves"), valores: serieDeCampo((p) => chavesDe(p.amostra)), tom: "acao" }]}
-				formatar={compacto}
+				zeroNaBase={false}
+				formatar={numero}
 				vazio={t("metricas.naoInforma")}
 			/>
 			<Grafico
@@ -433,7 +434,7 @@
 								{#if b.expires !== null}
 									{t("metricas.comPrazo", { pct: b.keys ? Math.round((b.expires / b.keys) * 100) : 0 })}
 								{:else}
-									{t("metricas.naoInforma")}
+									{t("metricas.comPrazoNaoInforma")}
 								{/if}
 							</span>
 						</li>

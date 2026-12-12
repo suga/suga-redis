@@ -31,12 +31,26 @@
 		/** Uma linha tracejada de referência (o máximo de memória, por exemplo). */
 		referencia?: number | null;
 		formatar: (n: number) => string;
+		/**
+		 * `false`: o eixo vai do menor ao maior valor, não do zero. Para um
+		 * número grande que varia pouco (7,2 milhões de chaves, entrando e
+		 * saindo centenas), começar do zero desenha uma reta no teto.
+		 */
+		zeroNaBase?: boolean;
 		/** O que dizer quando nenhuma série tem um valor sequer. */
 		vazio?: string;
 	}
 
-	let { titulo, tempos, series, empilhado = false, referencia = null, formatar, vazio = "" }: Props =
-		$props();
+	let {
+		titulo,
+		tempos,
+		series,
+		empilhado = false,
+		referencia = null,
+		formatar,
+		zeroNaBase = true,
+		vazio = "",
+	}: Props = $props();
 
 	const L = 300;
 	const A = 100;
@@ -60,10 +74,17 @@
 		);
 	});
 
-	let maximo = $derived.by(() => {
-		let m = referencia ?? 0;
-		for (const valores of topos) for (const v of valores) if (v !== null && v > m) m = v;
-		return m > 0 ? m : 1;
+	/** A faixa do eixo Y: `[base, topo]`. */
+	let faixa = $derived.by((): [number, number] => {
+		const todos = topos.flat().filter((v): v is number => v !== null);
+		if (referencia !== null) todos.push(referencia);
+		if (todos.length === 0) return [0, 1];
+		const topo = Math.max(...todos);
+		if (zeroNaBase) return [0, topo > 0 ? topo : 1];
+		const base = Math.min(...todos);
+		// Constante: uma reta no meio, e não colada no teto ou no chão.
+		if (topo === base) return [base - 1, topo + 1];
+		return [base, topo];
 	});
 
 	function x(i: number): number {
@@ -74,7 +95,8 @@
 	}
 
 	function y(v: number): number {
-		return A - (v / maximo) * A;
+		const [base, topo] = faixa;
+		return A - ((v - base) / (topo - base)) * A;
 	}
 
 	/** Os índices de cada trecho contínuo de uma série. */
@@ -102,7 +124,7 @@
 		const topo = indices.map((i, k) => `${k ? "L" : "M"}${x(i)},${y(valores[i]!)}`).join(" ");
 		const base = [...indices]
 			.reverse()
-			.map((i) => `L${x(i)},${y(debaixo ? (debaixo[i] ?? 0) : 0)}`)
+			.map((i) => `L${x(i)},${y(debaixo ? (debaixo[i] ?? faixa[0]) : faixa[0])}`)
 			.join(" ");
 		return `${topo} ${base} Z`;
 	}

@@ -130,7 +130,7 @@ test("a contagem de chaves vem da leitura, sem passar pelo seletor de bancos", a
 	render(MetricsPanel, { props: { hostId, db: 0 } });
 	await vi.advanceTimersByTimeAsync(0);
 	expect(screen.getByTestId("bancos")).toHaveTextContent("7.215.120");
-	expect(screen.getByTestId("bancos")).toHaveTextContent("este servidor não informa");
+	expect(screen.getByTestId("bancos")).toHaveTextContent("com prazo: este servidor não informa");
 
 	// Nem quando a leitura vem sem keyspace nenhum.
 	info.mockImplementation(async () => amostra({ keyspace: [] }));

@@ -121,6 +121,7 @@ export const en: Catalogo = {
 	"metricas.avisoFragmentacao": "High fragmentation: the process holds far more system memory than the data needs.",
 	"metricas.bancos": "Keys per database",
 	"metricas.comPrazo": "{pct}% with expiry",
+	"metricas.comPrazoNaoInforma": "with expiry: this server does not report it",
 	"metricas.lentos": "Slow commands",
 	"metricas.semLentos": "No slow commands logged.",
 	"arvore.escolhaChave": "Pick a key in the tree.",
