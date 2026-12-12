@@ -29,6 +29,12 @@
 		hosts: Host[];
 		selectedId: string | null;
 		/**
+		 * A versão que está rodando, no rodapé. Vem de fora (`getVersion`
+		 * do Tauri, na página) para esta lista seguir testável sem o Tauri
+		 * por baixo. Vazia enquanto a pergunta não voltou: aí não se mostra.
+		 */
+		versao?: string;
+		/**
 		 * Uma falha de conexão observada FORA desta lista — na prática, pela
 		 * área de trabalho, quando uma operação no host aberto não alcançou
 		 * o servidor.
@@ -66,6 +72,7 @@
 	}
 
 	let {
+		versao = "",
 		hosts,
 		selectedId,
 		falhaExterna,
@@ -296,6 +303,9 @@
 				{/each}
 			</select>
 		</label>
+		{#if versao}
+			<p class="versao mono" data-testid="versao">{t("app.versao", { versao })}</p>
+		{/if}
 	</div>
 </nav>
 
@@ -306,6 +316,12 @@
 		margin-top: auto;
 		padding: 0.6rem 0.75rem;
 		border-top: 1px solid var(--rule);
+	}
+
+	.versao {
+		margin: 0.4rem 0 0;
+		font-size: 0.72rem;
+		color: var(--muted);
 	}
 
 	.idioma {

@@ -19,6 +19,47 @@ pub(crate) const SCAN_COUNT: usize = 5_000;
 /// gigante numa varredura de banco grande.
 const METADATA_BATCH: usize = 200;
 
+/// Menor e maior `COUNT` que a varredura da ÁRVORE se permite pedir.
+///
+/// A árvore não usa um `COUNT` fixo: num host a 750 ms de distância, lotes
+/// de 5.000 transformavam 7 milhões de chaves em 1.400 idas e voltas — 18
+/// minutos de espera, quase toda ela de rede, com o servidor ocioso. Ver
+/// `proximo_count`.
+pub(crate) const SCAN_COUNT_MIN: usize = 1_000;
+pub(crate) const SCAN_COUNT_MAX: usize = 100_000;
+
+/// Quanto tempo de SERVIDOR um `SCAN` da árvore pode tomar, descontada a
+/// rede. Abaixo do piso o lote dobra; acima do teto, cai pela metade.
+///
+/// Cada `SCAN` ocupa o Redis (que atende um comando por vez) pelo tempo de
+/// percorrer o lote. 50 ms é uma pausa que um banco de produção absorve; a
+/// faixa até 150 ms evita que o lote oscile a cada variação da rede.
+const SCAN_SERVIDOR_PISO: std::time::Duration = std::time::Duration::from_millis(50);
+const SCAN_SERVIDOR_TETO: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// O `COUNT` do próximo `SCAN` da árvore, a partir de quanto o último levou.
+///
+/// `gasto` é o tempo de parede da chamada; `rede` é o menor tempo de ida e
+/// volta já visto neste host — a parte que não depende do tamanho do lote.
+/// O que sobra é, aproximadamente, o tempo que o servidor trabalhou. Uma
+/// oscilação da rede só pode AUMENTAR essa sobra, e o lote erra para o lado
+/// seguro: encolhe.
+pub(crate) fn proximo_count(
+    atual: usize,
+    gasto: std::time::Duration,
+    rede: std::time::Duration,
+) -> usize {
+    let servidor = gasto.saturating_sub(rede);
+    let proximo = if servidor < SCAN_SERVIDOR_PISO {
+        atual.saturating_mul(2)
+    } else if servidor > SCAN_SERVIDOR_TETO {
+        atual / 2
+    } else {
+        atual
+    };
+    proximo.clamp(SCAN_COUNT_MIN, SCAN_COUNT_MAX)
+}
+
 /// Separador usado para agrupar chaves em árvore por prefixo.
 const SEPARATOR: char = ':';
 
@@ -151,6 +192,10 @@ pub struct KeyTrie {
     /// pode pedir mais — ver `expand_branch`.
     teto_filhos: usize,
     estourou: bool,
+    /// Quando a varredura que encheu esta trie TERMINOU (ms Unix). `None`
+    /// enquanto ela corre — uma trie pela metade não tem idade, e não pode
+    /// ser mostrada como "a árvore de há X" no lugar de uma varredura nova.
+    pub feita_em: Option<i64>,
 }
 
 impl Default for KeyTrie {
@@ -203,6 +248,7 @@ impl KeyTrie {
             orcamento,
             teto_filhos: MAX_CHILDREN,
             estourou: false,
+            feita_em: None,
         }
     }
 
@@ -405,6 +451,96 @@ impl KeyTrie {
         }
     }
 
+    /// A trie inteira em bytes, para guardar em disco entre aberturas.
+    ///
+    /// Guarda só o que não se deduz: o prefixo completo e o nome da chave
+    /// terminal saem do caminho até o nó, e repeti-los dobraria o tamanho.
+    /// Com o teto de nós (`MAX_NODES`), nem um banco de milhões de chaves
+    /// passa de algumas dezenas de MB.
+    pub fn exportar(&self) -> Vec<u8> {
+        let guardada = TrieGuardada {
+            nos: self
+                .nos
+                .iter()
+                .map(|no| NoGuardado {
+                    label: no.label.clone(),
+                    count: no.count,
+                    filhos: no.filhos.values().copied().collect(),
+                    cortado: no.cortado,
+                    terminal: no.terminal.is_some(),
+                })
+                .collect(),
+            estourou: self.estourou,
+            feita_em: self.feita_em,
+        };
+        serde_json::to_vec(&guardada).unwrap_or_default()
+    }
+
+    /// O contrário de `exportar`. `None` para bytes que não são uma trie
+    /// válida (arquivo de uma versão antiga, corrompido): quem chama trata
+    /// como "não há árvore guardada" e varre do zero.
+    pub fn importar(bytes: &[u8]) -> Option<KeyTrie> {
+        let guardada: TrieGuardada = serde_json::from_slice(bytes).ok()?;
+        if guardada.nos.is_empty() {
+            return None;
+        }
+        let total = guardada.nos.len();
+        // Um índice de filho fora da arena, ou um nó alcançado duas vezes,
+        // é arquivo estragado — melhor varrer de novo que montar um ciclo.
+        let mut visto = vec![false; total];
+        let mut nos: Vec<Option<No>> = (0..total).map(|_| None).collect();
+        let mut pilha = vec![(0usize, String::new())];
+        visto[0] = true;
+        while let Some((indice, full_prefix)) = pilha.pop() {
+            let no = &guardada.nos[indice];
+            let mut filhos = std::collections::BTreeMap::new();
+            for &filho in &no.filhos {
+                if filho >= total || visto[filho] {
+                    return None;
+                }
+                visto[filho] = true;
+                let rotulo = guardada.nos[filho].label.clone();
+                let prefixo_filho = format!("{full_prefix}{rotulo}{SEPARATOR}");
+                filhos.insert(rotulo, filho);
+                pilha.push((filho, prefixo_filho));
+            }
+            let terminal = no
+                .terminal
+                .then(|| full_prefix.trim_end_matches(SEPARATOR).to_string());
+            nos[indice] = Some(No {
+                label: no.label.clone(),
+                full_prefix,
+                count: no.count,
+                filhos,
+                cortado: no.cortado,
+                terminal,
+            });
+        }
+        // Nós soltos (desvinculados por `remover`) não são alcançados a
+        // partir da raiz; viram nós vazios para os índices continuarem
+        // apontando para as mesmas posições.
+        let nos = nos
+            .into_iter()
+            .map(|no| {
+                no.unwrap_or(No {
+                    label: String::new(),
+                    full_prefix: String::new(),
+                    count: 0,
+                    filhos: std::collections::BTreeMap::new(),
+                    cortado: false,
+                    terminal: None,
+                })
+            })
+            .collect();
+        Some(KeyTrie {
+            nos,
+            orcamento: MAX_NODES,
+            teto_filhos: MAX_CHILDREN,
+            estourou: guardada.estourou,
+            feita_em: guardada.feita_em,
+        })
+    }
+
     fn achar(&self, prefixo: &str) -> Option<usize> {
         let mut atual = 0usize;
         for segmento in prefixo.trim_end_matches(SEPARATOR).split(SEPARATOR) {
@@ -415,6 +551,23 @@ impl KeyTrie {
         }
         Some(atual)
     }
+}
+
+/// A forma da trie em disco (ver `KeyTrie::exportar`).
+#[derive(Serialize, Deserialize)]
+struct TrieGuardada {
+    nos: Vec<NoGuardado>,
+    estourou: bool,
+    feita_em: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NoGuardado {
+    label: String,
+    count: u64,
+    filhos: Vec<usize>,
+    cortado: bool,
+    terminal: bool,
 }
 
 /// Um filho de um nível da árvore: um galho a abrir ou uma folha a ler.
@@ -562,6 +715,13 @@ pub struct ScanSnapshot {
     /// Os prefixos de primeiro nível achados até aqui, já contados.
     pub root: Vec<Branch>,
     pub done: bool,
+    /// Preenchido quando a `root` deste retrato NÃO é a da varredura em
+    /// andamento, e sim a árvore da varredura anterior (guardada em disco
+    /// ou ainda em memória), terminada neste instante (ms Unix). A tela
+    /// mostra essa árvore inteira e exata enquanto a nova corre por trás,
+    /// e diz de quando ela é. `None`: a `root` é a da varredura ao vivo, e
+    /// as contagens dela ainda estão crescendo.
+    pub cached_at: Option<i64>,
 }
 
 /// De quanto em quanto tempo a varredura manda um retrato para a tela.
@@ -584,12 +744,16 @@ pub async fn scan_trie(
     pw: Option<&str>,
     db: u8,
     trie: &std::sync::Mutex<KeyTrie>,
+    vitrine: Option<&std::sync::Mutex<KeyTrie>>,
     snapshot: impl Fn(ScanSnapshot),
 ) -> Result<(), ConnError> {
     let snapshot = &snapshot;
 
     pool.with_retry(host, db, pw, move |mut conn| async move {
+        let antes = std::time::Instant::now();
         let total_estimate: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await?;
+        // O `DBSIZE` não depende do tamanho de nada: o tempo dele é a rede.
+        let mut rede = antes.elapsed();
 
         // A trie recomeça a cada tentativa: uma reconexão no meio refaz o
         // cursor do zero, e misturar o que veio antes contaria chaves duas
@@ -597,57 +761,125 @@ pub async fn scan_trie(
         // sobreviverem ao recomeço.
         trie.lock().unwrap().limpar();
 
-        let mut cursor = 0u64;
+        let mut count = SCAN_COUNT;
         // `None` para o PRIMEIRO lote mandar retrato na hora: esperar o
         // intervalo deixaria a tela em branco no começo justamente quando a
         // pessoa está esperando ver alguma coisa.
         let mut ultimo_retrato: Option<std::time::Instant> = None;
 
+        let mut inicio = std::time::Instant::now();
+        let (mut next, mut lote) = pedir_scan(&mut conn, 0, count).await?;
+
         loop {
-            let (next, lote): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("COUNT")
-                .arg(SCAN_COUNT)
-                .query_async(&mut conn)
-                .await?;
+            let gasto = inicio.elapsed();
+            rede = rede.min(gasto);
+            count = proximo_count(count, gasto, rede);
 
-            // Um lote por travamento, não uma chave por travamento: quem
-            // abre um galho no meio da varredura precisa conseguir ler a
-            // trie entre os lotes, e travar cinco mil vezes por lote
-            // deixaria a leitura esperando por conta da disputa.
-            {
-                let mut trie = trie.lock().unwrap();
-                for chave in &lote {
-                    trie.inserir(chave);
+            // O lote que acabou de chegar entra na trie — e vai para a tela —
+            // ENQUANTO o próximo `SCAN` viaja. O `SCAN` não se divide (cada
+            // pedido precisa do cursor do anterior), mas montar a árvore não
+            // precisa esperar a rede, nem a rede esperar a árvore.
+            let chegou = std::mem::take(&mut lote);
+            let ultimo = next == 0;
+            let ultimo_retrato = &mut ultimo_retrato;
+            let inserir_e_mostrar = async move {
+                {
+                    // Um lote por travamento, não uma chave por travamento:
+                    // quem abre um galho no meio da varredura precisa
+                    // conseguir ler a trie entre os lotes.
+                    let mut trie = trie.lock().unwrap();
+                    for chave in &chegou {
+                        trie.inserir(chave);
+                    }
+                    if ultimo {
+                        trie.feita_em = Some(agora_ms());
+                    }
                 }
-            }
+                let na_hora = ultimo_retrato.is_none_or(|t| t.elapsed() >= INTERVALO_RETRATO);
+                if na_hora {
+                    snapshot(retrato(trie, vitrine, total_estimate, false));
+                    *ultimo_retrato = Some(std::time::Instant::now());
+                }
+            };
 
-            let na_hora = ultimo_retrato.is_none_or(|t| t.elapsed() >= INTERVALO_RETRATO);
-            if na_hora {
-                snapshot(retrato(trie, total_estimate, false));
-                ultimo_retrato = Some(std::time::Instant::now());
-            }
-
-            if next == 0 {
+            if ultimo {
+                inserir_e_mostrar.await;
                 break;
             }
-            cursor = next;
+
+            inicio = std::time::Instant::now();
+            // `future::join` sonda na ordem: o `SCAN` sai primeiro (o pedido
+            // vai para o socket na primeira sondagem) e o lote anterior entra
+            // na trie enquanto a resposta não chega.
+            let (resposta, ()) = futures_util::future::join(
+                pedir_scan(&mut conn, next, count),
+                inserir_e_mostrar,
+            )
+            .await;
+            (next, lote) = resposta?;
         }
 
-        snapshot(retrato(trie, total_estimate, true));
+        // O retrato final é SEMPRE o da varredura nova: é nele que a tela
+        // troca a árvore antiga pela de agora.
+        snapshot(retrato(trie, None, total_estimate, true));
         Ok(())
     })
     .await
 }
 
+/// Um `SCAN` da árvore. Função à parte para o comando viver tanto quanto o
+/// futuro que o envia.
+async fn pedir_scan(
+    conn: &mut MultiplexedConnection,
+    cursor: u64,
+    count: usize,
+) -> redis::RedisResult<(u64, Vec<String>)> {
+    redis::cmd("SCAN")
+        .arg(cursor)
+        .arg("COUNT")
+        .arg(count)
+        .query_async(conn)
+        .await
+}
+
+fn agora_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Um retrato da raiz, com o travamento segurado o mínimo possível.
-fn retrato(trie: &std::sync::Mutex<KeyTrie>, total_estimate: u64, done: bool) -> ScanSnapshot {
+///
+/// Com `vitrine`, a raiz mostrada é a dela — a árvore exata da varredura
+/// anterior —, e o andamento (`scanned`) é o da varredura nova, que corre
+/// por trás.
+fn retrato(
+    trie: &std::sync::Mutex<KeyTrie>,
+    vitrine: Option<&std::sync::Mutex<KeyTrie>>,
+    total_estimate: u64,
+    done: bool,
+) -> ScanSnapshot {
+    let scanned = trie.lock().unwrap().keys();
+    if let Some(vitrine) = vitrine {
+        let vitrine = vitrine.lock().unwrap();
+        if let Some(feita_em) = vitrine.feita_em {
+            return ScanSnapshot {
+                scanned,
+                total_estimate,
+                root: vitrine.level("").map(|n| n.children).unwrap_or_default(),
+                done,
+                cached_at: Some(feita_em),
+            };
+        }
+    }
     let trie = trie.lock().unwrap();
     ScanSnapshot {
-        scanned: trie.keys(),
+        scanned,
         total_estimate,
         root: trie.level("").map(|n| n.children).unwrap_or_default(),
         done,
+        cached_at: None,
     }
 }
 
@@ -1169,6 +1401,70 @@ mod tests {
     }
 
     #[test]
+    fn o_lote_dobra_quando_quase_todo_o_tempo_e_rede() {
+        let rede = std::time::Duration::from_millis(750);
+        let gasto = std::time::Duration::from_millis(770);
+        assert_eq!(proximo_count(5_000, gasto, rede), 10_000);
+    }
+
+    #[test]
+    fn o_lote_encolhe_quando_o_servidor_trabalha_demais() {
+        let rede = std::time::Duration::from_millis(10);
+        let gasto = std::time::Duration::from_millis(300);
+        assert_eq!(proximo_count(40_000, gasto, rede), 20_000);
+    }
+
+    #[test]
+    fn o_lote_fica_onde_esta_dentro_da_faixa() {
+        let rede = std::time::Duration::from_millis(10);
+        let gasto = std::time::Duration::from_millis(110);
+        assert_eq!(proximo_count(20_000, gasto, rede), 20_000);
+    }
+
+    #[test]
+    fn o_lote_nunca_passa_dos_limites() {
+        let zero = std::time::Duration::ZERO;
+        let muito = std::time::Duration::from_secs(5);
+        assert_eq!(proximo_count(SCAN_COUNT_MAX, zero, zero), SCAN_COUNT_MAX);
+        assert_eq!(proximo_count(SCAN_COUNT_MIN, muito, zero), SCAN_COUNT_MIN);
+    }
+
+    #[test]
+    fn a_trie_guardada_volta_igual() {
+        let mut trie = trie_de(&["a:b:1", "a:b:2", "a:c", "a", "z"]);
+        trie.remover("z");
+        trie.feita_em = Some(1_234);
+
+        let volta = KeyTrie::importar(&trie.exportar()).expect("a trie tinha que voltar");
+
+        for prefixo in ["", "a:", "a:b:"] {
+            assert_eq!(volta.level(prefixo), trie.level(prefixo), "nível {prefixo:?}");
+        }
+        assert_eq!(volta.keys(), trie.keys());
+        assert_eq!(volta.feita_em, Some(1_234));
+        // A chave terminal volta com o nome inteiro, não só o último pedaço.
+        let folhas: Vec<_> = volta
+            .level("a:b:")
+            .unwrap()
+            .children
+            .into_iter()
+            .filter_map(|b| b.leaf_key)
+            .collect();
+        assert_eq!(folhas, vec!["a:b:1".to_string(), "a:b:2".to_string()]);
+    }
+
+    #[test]
+    fn bytes_que_nao_sao_uma_trie_nao_viram_arvore() {
+        assert!(KeyTrie::importar(b"isto nao e json").is_none());
+        // Um filho apontando para fora da arena é arquivo estragado.
+        let estragado = br#"{"nos":[{"label":"","count":1,"filhos":[7],"cortado":false,"terminal":false}],"estourou":false,"feita_em":null}"#;
+        assert!(KeyTrie::importar(estragado).is_none());
+        // E um ciclo também: o nó 1 apontando de volta para a raiz.
+        let ciclo = br#"{"nos":[{"label":"","count":1,"filhos":[1],"cortado":false,"terminal":false},{"label":"a","count":1,"filhos":[0],"cortado":false,"terminal":false}],"estourou":false,"feita_em":null}"#;
+        assert!(KeyTrie::importar(ciclo).is_none());
+    }
+
+    #[test]
     fn um_nivel_dentro_do_teto_lista_tudo() {
         // Mil e setenta e oito cabem: nada de corte onde não precisa.
         let mut trie = KeyTrie::new();
@@ -1190,7 +1486,7 @@ mod tests {
             let pool = Pool::new();
             let host = test_host();
             let trie = std::sync::Mutex::new(KeyTrie::new());
-            scan_trie(&pool, &host, None, host.db, &trie, |_| {})
+            scan_trie(&pool, &host, None, host.db, &trie, None, |_| {})
                 .await
                 .unwrap();
 
@@ -1216,7 +1512,7 @@ mod tests {
             let pool = Pool::new();
             let host = test_host();
             let trie = std::sync::Mutex::new(KeyTrie::com_teto_de_filhos(4));
-            scan_trie(&pool, &host, None, host.db, &trie, |_| {})
+            scan_trie(&pool, &host, None, host.db, &trie, None, |_| {})
                 .await
                 .unwrap();
 
@@ -1261,7 +1557,7 @@ mod tests {
 
             let retratos = std::sync::Mutex::new(Vec::new());
             let trie = std::sync::Mutex::new(KeyTrie::new());
-            scan_trie(&pool, &host, None, host.db, &trie, |r: ScanSnapshot| {
+            scan_trie(&pool, &host, None, host.db, &trie, None, |r: ScanSnapshot| {
                 retratos.lock().unwrap().push(r);
             })
             .await

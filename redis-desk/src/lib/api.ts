@@ -81,6 +81,14 @@ export interface ScanSnapshot {
 	/** Os prefixos de primeiro nível achados até aqui, já contados. */
 	root: Branch[];
 	done: boolean;
+	/**
+	 * Quando a `root` é a árvore TERMINADA da varredura anterior (guardada
+	 * em disco ou ainda em memória), o instante em que ela terminou, em ms
+	 * Unix. A tela a mostra inteira e exata, com a idade, enquanto a nova
+	 * corre por trás. `null`: a `root` é a da varredura ao vivo, e as
+	 * contagens ainda crescem — a tela as estima.
+	 */
+	cached_at: number | null;
 }
 
 /**
@@ -314,6 +322,8 @@ export interface ApiError {
 		| "cluster_single_db"
 		| "protocol"
 		| "key_gone"
+		/** O banco passou do teto de chaves do índice de busca nos valores. */
+		| "index_too_big"
 		| "not_editable"
 		| "ambiguous"
 		| "config"
@@ -476,6 +486,14 @@ export const MAX_BACKUP_BYTES = 64 * 1024 * 1024;
  * errada. `delete-prefix.test.ts` lê a constante do fonte Rust e compara.
  */
 export const MAX_ENUMERATED = 100_000;
+
+/**
+ * Acima de quantas chaves o índice de busca nos valores não é montado —
+ * espelho de `MAX_INDEXED_KEYS` em `src-tauri/src/core/index.rs`, com o
+ * mesmo teste de igualdade em `delete-prefix.test.ts`. A linha do índice
+ * cita este número.
+ */
+export const MAX_INDEXED_KEYS = 200_000;
 
 /**
  * Varre um ou mais prefixos e guarda os nomes achados, sem apagar nada

@@ -129,6 +129,7 @@ async function montar(partes: Partial<Host> = {}) {
 		total_estimate: 1_241,
 		root: RAIZ,
 		done: true,
+		cached_at: null,
 	});
 
 	await screen.findByRole("button", { name: /sessao/ });

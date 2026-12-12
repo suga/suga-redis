@@ -17,7 +17,7 @@ import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 
 import DeletePrefixDialog from "$lib/DeletePrefixDialog.svelte";
-import { MAX_BACKUP_BYTES, MAX_ENUMERATED } from "$lib/api";
+import { MAX_BACKUP_BYTES, MAX_ENUMERATED, MAX_INDEXED_KEYS } from "$lib/api";
 import type { BackupRequest, EnumerationHandle, Host } from "$lib/api";
 
 function hostDe(partes: Partial<Host> = {}): Host {
@@ -354,6 +354,14 @@ test("o teto de chaves citado na frase é o mesmo que o Rust aplica", () => {
 	expect(achado).not.toBeNull();
 
 	expect(numeroDoRust(achado![1])).toBe(MAX_ENUMERATED);
+});
+
+test("o teto do índice citado na tela é o mesmo que o Rust aplica", () => {
+	const fonte = readFileSync("src-tauri/src/core/index.rs", "utf8");
+	const achado = /pub const MAX_INDEXED_KEYS: u64 = ([^;]+);/.exec(fonte);
+	expect(achado).not.toBeNull();
+
+	expect(numeroDoRust(achado![1])).toBe(MAX_INDEXED_KEYS);
 });
 
 /**

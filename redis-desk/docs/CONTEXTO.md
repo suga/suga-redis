@@ -379,6 +379,34 @@ texto. O validador em `src/lib/json.ts` usa o `JSON.parse` só para o
 A varredura de nomes faz **11 idas e voltas** para 50 mil chaves (eram 350,
 quando metadados inúteis eram coletados junto).
 
+**Banco grande e longe** (7,2 milhões de chaves, Valkey serverless a ~750 ms)
+é outra escala, e a árvore tem três peças para ele:
+
+- **Árvore guardada.** Cada varredura terminada vai para o SQLite
+  (`tree_cache`, via `KeyTrie::exportar`; o teto de nós a limita a dezenas de
+  MB). Ao abrir o banco de novo, ela aparece na hora, exata e com a idade
+  ("árvore guardada há 2 h · atualizando"), e responde a `tree_level`
+  enquanto a varredura nova enche uma trie À PARTE (`fresh_trees`). A nova só
+  toma o lugar da antiga no retrato final — dentro do callback, ANTES de ele
+  ir para a tela, porque a tela relê os galhos abertos ao recebê-lo. Apagar ou
+  restaurar chaves no meio mexe nas DUAS tries; desconectar tira a nova do
+  mapa e ela não troca mais nada. "Varrer de novo" usa o mesmo caminho com a
+  árvore em memória.
+- **Estimativa na primeira vez.** Sem árvore guardada, as contagens aparecem
+  como `vistas × total ÷ lidas` ("≈ 290.000"): a ordem do `SCAN` é a dos
+  baldes de hash, aleatória para o nome. Abaixo de 20 vistas mostra o piso
+  ("3+"), não estimativa. O "≈" some quando a leitura termina.
+- **`COUNT` adaptativo** (`proximo_count`): dobra enquanto o servidor gasta
+  menos de 50 ms por `SCAN` (descontada a menor ida e volta já vista), cai
+  pela metade acima de 150 ms, entre 1.000 e 100.000. E cada lote entra na
+  trie enquanto o próximo `SCAN` viaja. O `SCAN` em si não se paraleliza:
+  cada pedido precisa do cursor do anterior, e repartir cursores atrás do
+  proxy do serverless arrisca pular chaves.
+
+**Não segure a trava de uma trie ao chamar o retrato.** Quem o recebe pode
+abrir um galho, isto é, ler a mesma trie — com `std::sync::Mutex` isso é
+um auto-travamento, e o teste da segunda abertura travou exatamente assim.
+
 O **índice de valores** (`rescan`) é outra conta: ele lê o valor de cada
 chave, com 4–5 idas e voltas em sequência por chave. Lido uma chave de cada
 vez, num host remoto de ~30 ms, 441 chaves levavam mais de um minuto com o
@@ -386,7 +414,9 @@ servidor ocioso. Hoje ele lê até `READ_CONCURRENCY` (32) chaves ao mesmo
 tempo pela mesma `MultiplexedConnection`, preservando a ordem do `SCAN`
 (`buffered`, não `buffer_unordered`). E, no "Varrer de novo", ele corre
 **depois** da árvore e **em segundo plano**: a linha só diz "atualizando…",
-sem contagem, e o seletor de banco não trava. É a exceção deliberada à regra
+sem contagem, e o seletor de banco não trava. Acima de `MAX_INDEXED_KEYS`
+(200 mil, espelhado em `api.ts` com teste de igualdade) ele recusa antes do
+primeiro `SCAN` (`index_too_big`) e a linha diz que está desligado. É a exceção deliberada à regra
 de que operação longa mostra número — esta não é algo por que a pessoa
 esteja esperando, e o "Varrendo 9 de 441" fazia o aplicativo parecer lento.
 
