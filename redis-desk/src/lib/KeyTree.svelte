@@ -583,7 +583,12 @@
 							</span>
 							<span class="rotulo">{branch.label}</span>
 							{#if branch.leaf_key === null}
-								<span class="contagem mono">{contagemEstimada(branch.count, estimativa)}</span>
+								{@const contagem = contagemEstimada(branch.count, estimativa)}
+								<span
+									class="contagem mono"
+									class:estimada={contagem.estimada}
+									title={contagem.estimada ? t("contagem.estimada") : undefined}
+								>{contagem.texto}</span>
 							{/if}
 						</button>
 					{:else if linha.papel === "cortado" && linha.prefixo}
@@ -732,6 +737,13 @@
 		margin-left: auto;
 		color: var(--text-faint);
 		font-size: 0.85em;
+		transition: opacity 300ms ease;
+	}
+
+	/* Ainda estimada: mesmo lugar, mesmo formato, só mais quieta. Vira o tom
+	   normal sozinha quando a leitura termina — sem sinal nenhum a decifrar. */
+	.contagem.estimada {
+		opacity: 0.6;
 	}
 
 	.aviso {

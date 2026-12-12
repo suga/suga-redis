@@ -245,6 +245,11 @@ pub struct AppState {
     /// ou restaurar chaves no meio do caminho precisa alcançar as DUAS —
     /// senão a chave apagada volta quando a nova toma o lugar da antiga.
     pub fresh_trees: Mutex<TreeCache>,
+    /// Os hosts cuja última leitura de métricas falhou. A aba de métricas
+    /// lê a cada 2 s: sem isto, uma queda de uma hora viraria 1.800 linhas
+    /// no log, empurrando para fora tudo o que importa. Com isto, viram duas
+    /// — a queda e a volta.
+    pub metrics_failing: Mutex<std::collections::HashSet<String>>,
     /// As contagens de prefixo já feitas e ainda não confirmadas, por id.
     ///
     /// É aqui que a lista de nomes mora entre `enumerate_prefix` e
@@ -317,6 +322,7 @@ impl AppState {
             approvals: Arc::new(ApprovalQueue::new()),
             trees: Mutex::new(TreeCache::new()),
             fresh_trees: Mutex::new(TreeCache::new()),
+            metrics_failing: Mutex::new(std::collections::HashSet::new()),
             enumerations: Mutex::new(HashMap::new()),
             deletions: Mutex::new(HashMap::new()),
             scans: Mutex::new(HashMap::new()),
@@ -880,6 +886,76 @@ fn remember_keys_in_tree<'a>(
             trie.inserir(key);
         }
     }
+}
+
+// ---------------------------------------------------------------- métricas
+
+/// Uma leitura de `INFO` do host, para a aba de métricas.
+///
+/// Não passa por `registrar`, de propósito: ela roda a cada 2 s, e num
+/// host a ~750 ms toda leitura seria "lenta" e não diria nada. O log ganha
+/// só as MUDANÇAS — a primeira falha depois de leituras boas, e a volta.
+pub async fn server_info(
+    state: &AppState,
+    host_id: &str,
+) -> Result<crate::core::metrics::InfoSample> {
+    let (host, pw) = state.host_and_password(host_id)?;
+    let resultado = crate::core::metrics::read_info(&state.pool, &host, pw.as_deref()).await;
+    let estava_falhando = {
+        let mut falhando = state.metrics_failing.lock().unwrap();
+        match &resultado {
+            Err(_) => !falhando.insert(host_id.to_string()),
+            Ok(_) => falhando.remove(host_id),
+        }
+    };
+    match &resultado {
+        Err(err) if !estava_falhando => state.logs.push(LogEntry {
+            at_ms: now_ms(),
+            kind: LogKind::Failure,
+            host: host.name.clone(),
+            db: None,
+            operation: "metrics".to_string(),
+            duration_ms: None,
+            detail: Some(err.to_string()),
+        }),
+        Ok(_) if estava_falhando => state.logs.push(LogEntry {
+            at_ms: now_ms(),
+            kind: LogKind::Connection,
+            host: host.name.clone(),
+            db: None,
+            operation: "metrics".to_string(),
+            duration_ms: None,
+            detail: Some("voltou a responder".to_string()),
+        }),
+        _ => {}
+    }
+    Ok(resultado?)
+}
+
+/// Os últimos comandos lentos do host. `None`: o servidor não informa.
+/// Falhas não vão ao log — a leitura de `INFO`, ao lado, já conta a queda.
+pub async fn slowlog(
+    state: &AppState,
+    host_id: &str,
+) -> Result<Option<Vec<crate::core::metrics::SlowEntry>>> {
+    let (host, pw) = state.host_and_password(host_id)?;
+    Ok(crate::core::metrics::read_slowlog(&state.pool, &host, pw.as_deref()).await?)
+}
+
+#[tauri::command]
+pub async fn cmd_server_info(
+    state: tauri::State<'_, AppState>,
+    host_id: String,
+) -> Result<crate::core::metrics::InfoSample> {
+    server_info(&state, &host_id).await
+}
+
+#[tauri::command]
+pub async fn cmd_slowlog(
+    state: tauri::State<'_, AppState>,
+    host_id: String,
+) -> Result<Option<Vec<crate::core::metrics::SlowEntry>>> {
+    slowlog(&state, &host_id).await
 }
 
 /// Refaz o índice de busca do (host, banco). `progress` é chamado a cada
@@ -2373,6 +2449,78 @@ mod tests {
             "no fim, a árvore nova tinha que tomar o lugar"
         );
         assert!(state.fresh_trees.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn server_info_reads_the_test_redis() {
+        let (_dir, state) = test_state();
+        let host_id = add_host(&state, host_spec(Env::Dev), None).unwrap();
+        let amostra = server_info(&state, &host_id).await.unwrap();
+        assert!(amostra.used_memory.is_some());
+        assert!(amostra.server.as_deref().unwrap_or("").starts_with("Redis"));
+        assert!(!amostra.commands.is_empty(), "INFO everything traz cmdstat");
+        assert!(
+            amostra.read_ms.is_some(),
+            "a leitura mede quanto levou — é a latência que a aba mostra"
+        );
+    }
+
+    #[tokio::test]
+    async fn slowlog_reads_without_error() {
+        let (_dir, state) = test_state();
+        let host_id = add_host(&state, host_spec(Env::Dev), None).unwrap();
+        assert!(matches!(slowlog(&state, &host_id).await, Ok(Some(_))));
+    }
+
+    #[tokio::test]
+    async fn a_metrics_outage_logs_two_lines_not_one_per_read() {
+        let (_dir, state) = test_state();
+        // Uma porta que acabou de ser liberada: ninguém escuta nela.
+        let porta = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let host_id = add_host(&state, host_spec_on_port(Env::Dev, porta), None).unwrap();
+        let linhas_de_metricas = |state: &AppState| {
+            logs(state)
+                .into_iter()
+                .filter(|e| e.operation == "metrics")
+                .collect::<Vec<_>>()
+        };
+
+        for _ in 0..3 {
+            assert!(server_info(&state, &host_id).await.is_err());
+        }
+        let depois_da_queda = linhas_de_metricas(&state);
+        assert_eq!(
+            depois_da_queda.len(),
+            1,
+            "três falhas seguidas são UMA linha"
+        );
+        assert_eq!(depois_da_queda[0].kind, LogKind::Failure);
+
+        // O host volta: a porta passa a ser a do Redis de teste.
+        update_host(
+            &state,
+            Host {
+                id: host_id.clone(),
+                ..host_spec(Env::Dev)
+            },
+            None,
+        )
+        .unwrap();
+        server_info(&state, &host_id).await.unwrap();
+        server_info(&state, &host_id).await.unwrap();
+
+        let tudo = linhas_de_metricas(&state);
+        assert_eq!(
+            tudo.len(),
+            2,
+            "a volta é UMA linha, e leituras boas não anotam nada"
+        );
+        // O anel vem do mais recente para o mais antigo: a volta é a [0].
+        assert_eq!(tudo[0].kind, LogKind::Connection);
+        assert!(tudo[0].detail.as_deref().unwrap_or("").contains("voltou"));
     }
 
     #[test]

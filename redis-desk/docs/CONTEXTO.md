@@ -422,6 +422,23 @@ esteja esperando, e o "Varrendo 9 de 441" fazia o aplicativo parecer lento.
 
 ---
 
+### Métricas do servidor (aba Métricas)
+
+Lê `INFO everything` a cada 2 s e `SLOWLOG GET 20` a cada 10 s, **só com a
+aba montada e a janela visível**, nunca duas leituras em voo por host (trava
+no módulo, `metricas.ts`). Taxas saem da diferença entre duas leituras, e
+são descartadas quando o `run_id` muda, um contador desce ou passou mais de
+3 ciclos (vão). A leitura NÃO passa por `registrar`: o log ganha só a queda
+e a volta (`metrics_failing`), senão uma hora fora do ar seriam 1.800 linhas.
+
+**O Valkey serverless da AWS esconde o `INFO`**: devolve só versão e papel, e
+`INFO <seção>` volta vazio — as métricas desse produto ficam no CloudWatch.
+A aba detecta isso (sem ops/s, memória e conexões) e entra em modo limitado:
+um aviso, mais chaves no banco (`DBSIZE`, completado no Rust, dentro da
+leitura) e a latência medida daqui (`read_ms`).
+
+---
+
 ## Onde está incompleto
 
 ### 1. O host serverless: a causa raiz segue aberta

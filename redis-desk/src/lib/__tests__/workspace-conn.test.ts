@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { beforeEach, expect, test, vi } from "vitest";
 
@@ -19,6 +19,8 @@ vi.mock("$lib/api", async (importOriginal) => ({
 	listDbs: vi.fn(async () => []),
 	onTreeProgress: vi.fn(async () => () => {}),
 	scanTree: vi.fn(async () => undefined),
+	serverInfo: vi.fn(() => new Promise(() => {})),
+	slowlog: vi.fn(async () => []),
 	rescan: vi.fn(),
 	scanStatus: vi.fn(async () => null),
 	writeValue: vi.fn(),
@@ -35,7 +37,7 @@ vi.mock("$lib/api", async (importOriginal) => ({
 	cancelEnumeration: vi.fn(async () => true),
 }));
 
-import { onTreeProgress, scanTree } from "$lib/api";
+import { onTreeProgress, scanTree, serverInfo } from "$lib/api";
 import Workspace from "$lib/Workspace.svelte";
 import type { Host, TreeProgress } from "$lib/api";
 
@@ -169,7 +171,14 @@ test("durante a primeira varredura, as contagens já aparecem estimadas", async 
 		done: false,
 		cached_at: null,
 	});
-	expect(await screen.findByText("≈ 290.000")).toBeInTheDocument();
+	const contagem = await screen.findByText("290 mil");
+	// Estimada, mas sem sinal a decifrar: só mais quieta, com a explicação
+	// a um passar de mouse.
+	expect(contagem).toHaveClass("estimada");
+	expect(contagem).toHaveAttribute("title", expect.stringContaining("Estimativa"));
+	// E a leitura não ocupa a tela com porcentagem e contagem de chaves.
+	expect(screen.queryByText(/%/)).not.toBeInTheDocument();
+	expect(screen.queryByText(/7\.215\.120/)).not.toBeInTheDocument();
 });
 
 test("a árvore guardada aparece exata, com a idade, enquanto a nova corre", async () => {
@@ -191,7 +200,17 @@ test("a árvore guardada aparece exata, com a idade, enquanto a nova corre", asy
 		cached_at: Date.now() - 2 * 60 * 60 * 1000,
 	});
 	// Exata: é a contagem de quando ela terminou, não uma amostra.
-	expect(await screen.findByText("293.434")).toBeInTheDocument();
-	expect(screen.queryByText(/≈/)).not.toBeInTheDocument();
-	expect(screen.getByText(/Árvore guardada há 2 h/)).toBeInTheDocument();
+	const contagem = await screen.findByText("293.434");
+	expect(contagem).not.toHaveClass("estimada");
+	// A idade não ocupa a tela: fica na dica do filete de leitura.
+	expect(screen.getByTestId("lendo")).toHaveAttribute(
+		"title",
+		expect.stringContaining("Árvore guardada há 2 h"),
+	);
+});
+
+test("a aba Métricas lê o servidor do host aberto", async () => {
+	render(Workspace, { props: { host: host(), falhaConexao: null } });
+	await fireEvent.click(screen.getByRole("button", { name: "Métricas" }));
+	await waitFor(() => expect(vi.mocked(serverInfo)).toHaveBeenCalledWith("h1"));
 });
