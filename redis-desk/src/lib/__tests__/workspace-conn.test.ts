@@ -169,7 +169,14 @@ test("durante a primeira varredura, as contagens já aparecem estimadas", async 
 		done: false,
 		cached_at: null,
 	});
-	expect(await screen.findByText("≈ 290.000")).toBeInTheDocument();
+	const contagem = await screen.findByText("290 mil");
+	// Estimada, mas sem sinal a decifrar: só mais quieta, com a explicação
+	// a um passar de mouse.
+	expect(contagem).toHaveClass("estimada");
+	expect(contagem).toHaveAttribute("title", expect.stringContaining("Estimativa"));
+	// E a leitura não ocupa a tela com porcentagem e contagem de chaves.
+	expect(screen.queryByText(/%/)).not.toBeInTheDocument();
+	expect(screen.queryByText(/7\.215\.120/)).not.toBeInTheDocument();
 });
 
 test("a árvore guardada aparece exata, com a idade, enquanto a nova corre", async () => {
@@ -191,7 +198,11 @@ test("a árvore guardada aparece exata, com a idade, enquanto a nova corre", asy
 		cached_at: Date.now() - 2 * 60 * 60 * 1000,
 	});
 	// Exata: é a contagem de quando ela terminou, não uma amostra.
-	expect(await screen.findByText("293.434")).toBeInTheDocument();
-	expect(screen.queryByText(/≈/)).not.toBeInTheDocument();
-	expect(screen.getByText(/Árvore guardada há 2 h/)).toBeInTheDocument();
+	const contagem = await screen.findByText("293.434");
+	expect(contagem).not.toHaveClass("estimada");
+	// A idade não ocupa a tela: fica na dica do filete de leitura.
+	expect(screen.getByTestId("lendo")).toHaveAttribute(
+		"title",
+		expect.stringContaining("Árvore guardada há 2 h"),
+	);
 });

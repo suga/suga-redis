@@ -72,6 +72,7 @@ export const es: Catalogo = {
 	"leitura.emSegundoPlano": "Leyendo las claves en segundo plano",
 	"leitura.atualizandoGuardada": "Árbol guardado {quando} · actualizando",
 	"leitura.rotulo": "Progreso de la lectura de claves",
+	"contagem.estimada": "Estimación — el número queda exacto cuando termina la lectura de la base",
 	"aba.valor": "Valor",
 	"aba.busca": "Búsqueda",
 	"aba.historico": "Historial",

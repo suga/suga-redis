@@ -70,6 +70,7 @@ export const ptBR = {
 	"leitura.emSegundoPlano": "Lendo as chaves em segundo plano",
 	"leitura.atualizandoGuardada": "Árvore guardada {quando} · atualizando",
 	"leitura.rotulo": "Progresso da leitura das chaves",
+	"contagem.estimada": "Estimativa — o número fica exato quando a leitura do banco termina",
 	"aba.valor": "Valor",
 	"aba.busca": "Busca",
 	"aba.historico": "Histórico",

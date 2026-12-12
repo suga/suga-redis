@@ -327,6 +327,22 @@
 			: null,
 	);
 
+	/** A frase inteira da leitura, para a dica do filete. */
+	let detalheDaLeitura = $derived.by(() => {
+		if (!lendo) return "";
+		const frase =
+			lendo.cached_at !== null
+				? t("leitura.atualizandoGuardada", {
+						quando: haQuantoTempo(
+							Math.max(0, Math.round((Date.now() - lendo.cached_at) / 1000)),
+						),
+					})
+				: t("leitura.emSegundoPlano");
+		return lendo.total_estimate > 0
+			? `${frase} · ${numero(lendo.scanned)} / ${numero(lendo.total_estimate)}`
+			: frase;
+	});
+
 	/** Quanto da leitura já veio, de 0 a 100. */
 	let porcentagem = $derived(
 		lendo && lendo.total_estimate > 0
@@ -965,35 +981,24 @@
 			{/if}
 		</div>
 
+		<!--
+			A leitura do banco é trabalho de FUNDO, e a tela a trata assim: um
+			filete no topo da árvore, sem texto nem porcentagem. "6% (452.453
+			de 7.214.762)" chamava a atenção justamente para a espera, num
+			momento em que a árvore já está na tela e dá para usar. O detalhe
+			continua a um passar de mouse, para quem quiser.
+		-->
 		{#if lendo}
-			<div class="lendo" data-testid="lendo">
-				<p class="lendo-linha">
-					{#if lendo.cached_at !== null}
-						{t("leitura.atualizandoGuardada", {
-							quando: haQuantoTempo(
-								Math.max(0, Math.round((Date.now() - lendo.cached_at) / 1000)),
-							),
-						})}
-					{:else}
-						{t("leitura.emSegundoPlano")}
-					{/if}
-					{#if lendo.total_estimate > 0}
-						<span class="mono">
-							{porcentagem}% ({numero(lendo.scanned)} de {numero(lendo.total_estimate)})
-						</span>
-					{/if}
-				</p>
-				<div
-					class="barra"
-					role="progressbar"
-					aria-valuenow={porcentagem}
-					aria-valuemin="0"
-					aria-valuemax="100"
-					aria-label={t("leitura.rotulo")}
-				>
-					<div class="barra-cheia" style="width: {porcentagem}%"></div>
-				</div>
-			</div>
+			<div
+				class="lendo"
+				data-testid="lendo"
+				role="progressbar"
+				aria-label={t("leitura.rotulo")}
+				aria-valuenow={lendo.total_estimate > 0 ? porcentagem : undefined}
+				aria-valuemin="0"
+				aria-valuemax="100"
+				title={detalheDaLeitura}
+			></div>
 		{/if}
 
 		<div class="arvore">
@@ -1240,31 +1245,40 @@
 		font-size: 0.9rem;
 	}
 
+	/* Um filete indeterminado: diz "trabalhando" sem dizer "falta muito". */
 	.lendo {
-		padding: 0.8rem;
-	}
-
-	.lendo-linha {
-		margin: 0 0 0.45rem;
-		color: var(--text-dim);
-		font-size: 0.92rem;
-	}
-
-	/* Barra fina, sem animação própria: ela já se move sozinha conforme os
-	   lotes chegam, e um brilho correndo por cima só competiria com isso. */
-	.barra {
-		height: 3px;
-		background: var(--panel-dark);
-		border-radius: 999px;
+		position: relative;
+		height: 2px;
 		overflow: hidden;
+		background: var(--panel-dark);
 	}
 
-	.barra-cheia {
-		height: 100%;
+	.lendo::after {
+		content: "";
+		position: absolute;
+		inset: 0 auto 0 0;
+		width: 30%;
 		background: var(--action);
-		transition: width 120ms linear;
+		opacity: 0.7;
+		animation: correr 1.6s ease-in-out infinite;
 	}
 
+	@keyframes correr {
+		from {
+			transform: translateX(-100%);
+		}
+		to {
+			transform: translateX(340%);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.lendo::after {
+			animation: none;
+			width: 100%;
+			opacity: 0.35;
+		}
+	}
 
 	@media (max-width: 52rem) {
 		.trabalho {

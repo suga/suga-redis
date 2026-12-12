@@ -72,6 +72,7 @@ export const en: Catalogo = {
 	"leitura.emSegundoPlano": "Reading the keys in the background",
 	"leitura.atualizandoGuardada": "Tree saved {quando} · updating",
 	"leitura.rotulo": "Progress of the key reading",
+	"contagem.estimada": "Estimate — the number becomes exact when the database read finishes",
 	"aba.valor": "Value",
 	"aba.busca": "Search",
 	"aba.historico": "History",

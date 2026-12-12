@@ -50,6 +50,12 @@ export function numero(valor: number): string {
  */
 export const MINIMO_PARA_ESTIMAR = 20;
 
+/** Uma contagem pronta para a tela, e se ela ainda é estimativa. */
+export interface Contagem {
+	texto: string;
+	estimada: boolean;
+}
+
 /**
  * A contagem de um galho enquanto a varredura ainda corre.
  *
@@ -59,19 +65,20 @@ export const MINIMO_PARA_ESTIMAR = 20;
  * estima o galho inteiro muito antes de a leitura acabar. `fator` é esse
  * `total ÷ lidas`; `null` quando a contagem já é exata.
  *
- * - fator `null`: o número exato, como sempre foi;
- * - poucas vistas: o que foi visto com um "+", porque é um piso e não uma
- *   estimativa — dizer "≈" ali seria inventar;
- * - o resto: "≈" e dois algarismos significativos, porque mais do que isso
- *   seria uma precisão que a amostra não tem.
+ * A estimativa sai compacta e com dois algarismos ("5,6 mi", "920"), sem
+ * "≈" nem "+": esses sinais faziam a árvore inteira parecer imprecisa. Quem
+ * diz que o número ainda vai mudar é `estimada`, que a tela traduz num tom
+ * mais apagado e numa dica ao passar o mouse. Com poucas vistas o número é
+ * o que foi visto — um piso, não uma conta.
  */
-export function contagemEstimada(vistas: number, fator: number | null): string {
-	if (fator === null || fator <= 1) return numero(vistas);
-	if (vistas < MINIMO_PARA_ESTIMAR) return `${numero(vistas)}+`;
-	const bruto = vistas * fator;
-	const casas = Math.max(0, Math.floor(Math.log10(bruto)) - 1);
-	const redondo = Math.round(bruto / 10 ** casas) * 10 ** casas;
-	return `≈ ${numero(redondo)}`;
+export function contagemEstimada(vistas: number, fator: number | null): Contagem {
+	if (fator === null || fator <= 1) return { texto: numero(vistas), estimada: false };
+	if (vistas < MINIMO_PARA_ESTIMAR) return { texto: numero(vistas), estimada: true };
+	const compacto = new Intl.NumberFormat(idioma(), {
+		notation: "compact",
+		maximumSignificantDigits: 2,
+	});
+	return { texto: compacto.format(vistas * fator), estimada: true };
 }
 
 /**
