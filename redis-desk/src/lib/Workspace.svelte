@@ -15,6 +15,7 @@
 	import LogPanel from "$lib/LogPanel.svelte";
 	import NewKeyDialog from "$lib/NewKeyDialog.svelte";
 	import SearchPanel from "$lib/SearchPanel.svelte";
+	import MetricsPanel from "$lib/MetricsPanel.svelte";
 	import ValuePanel from "$lib/ValuePanel.svelte";
 	import { haQuantoTempo, numero } from "$lib/formato";
 	import { t } from "$lib/i18n.svelte";
@@ -263,13 +264,14 @@
 	 */
 	let geracaoApagar = 0;
 
-	type Aba = "valor" | "busca" | "historico" | "logs";
+	type Aba = "valor" | "busca" | "historico" | "logs" | "metricas";
 	let aba = $state<Aba>("valor");
 	const ABAS = [
 		{ id: "valor", chave: "aba.valor" },
 		{ id: "busca", chave: "aba.busca" },
 		{ id: "historico", chave: "aba.historico" },
 		{ id: "logs", chave: "aba.logs" },
+		{ id: "metricas", chave: "aba.metricas" },
 	] as const satisfies { id: Aba; chave: Parameters<typeof t>[0] }[];
 
 	onMount(() => {
@@ -1051,6 +1053,10 @@
 			<HistoryPanel hostId={host.id} onRolledBack={escreveu} />
 		{:else if aba === "logs"}
 			<LogPanel />
+		{:else if aba === "metricas"}
+			{#key host.id}
+				<MetricsPanel hostId={host.id} {db} />
+			{/key}
 		{:else if erro}
 			<ErroTecnico assunto="erro.aoLerChave" detalhe={erro} />
 		{:else if selecionada}

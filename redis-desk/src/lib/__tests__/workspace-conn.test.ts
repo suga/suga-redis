@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { beforeEach, expect, test, vi } from "vitest";
 
@@ -19,6 +19,8 @@ vi.mock("$lib/api", async (importOriginal) => ({
 	listDbs: vi.fn(async () => []),
 	onTreeProgress: vi.fn(async () => () => {}),
 	scanTree: vi.fn(async () => undefined),
+	serverInfo: vi.fn(() => new Promise(() => {})),
+	slowlog: vi.fn(async () => []),
 	rescan: vi.fn(),
 	scanStatus: vi.fn(async () => null),
 	writeValue: vi.fn(),
@@ -35,7 +37,7 @@ vi.mock("$lib/api", async (importOriginal) => ({
 	cancelEnumeration: vi.fn(async () => true),
 }));
 
-import { onTreeProgress, scanTree } from "$lib/api";
+import { onTreeProgress, scanTree, serverInfo } from "$lib/api";
 import Workspace from "$lib/Workspace.svelte";
 import type { Host, TreeProgress } from "$lib/api";
 
@@ -205,4 +207,10 @@ test("a árvore guardada aparece exata, com a idade, enquanto a nova corre", asy
 		"title",
 		expect.stringContaining("Árvore guardada há 2 h"),
 	);
+});
+
+test("a aba Métricas lê o servidor do host aberto", async () => {
+	render(Workspace, { props: { host: host(), falhaConexao: null } });
+	await fireEvent.click(screen.getByRole("button", { name: "Métricas" }));
+	await waitFor(() => expect(vi.mocked(serverInfo)).toHaveBeenCalledWith("h1"));
 });
