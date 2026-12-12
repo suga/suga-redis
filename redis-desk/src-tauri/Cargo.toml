@@ -1,6 +1,6 @@
 [package]
 name = "suga-redis"
-version = "0.4.1"
+version = "0.5.0"
 description = "Suga-Redis: cliente de mesa para Redis, com servidor MCP embutido"
 authors = ["Marco Sugamele"]
 edition = "2024"
