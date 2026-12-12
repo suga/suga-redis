@@ -587,6 +587,74 @@ export function onBulkBackupProgress(
 	return listen<number>("bulk://backup-progress", (event) => handler(event.payload));
 }
 
+// ---------------------------------------------------------------- métricas
+
+/** Uma leitura de `INFO`. `null` em qualquer campo: o servidor não informou. */
+export interface InfoSample {
+	at_ms: number;
+	/** Muda quando outro processo responde (reinício, ou outro nó atrás de proxy). */
+	run_id: string | null;
+	/** "Redis 7.4.9" ou "Valkey 8.0.1". */
+	server: string | null;
+	uptime_secs: number | null;
+	role: string | null;
+	ops_per_sec: number | null;
+	used_memory: number | null;
+	/** `null` também quando o servidor não tem limite configurado. */
+	maxmemory: number | null;
+	maxmemory_policy: string | null;
+	connected_clients: number | null;
+	blocked_clients: number | null;
+	input_kbps: number | null;
+	output_kbps: number | null;
+	keyspace_hits: number | null;
+	keyspace_misses: number | null;
+	expired_keys: number | null;
+	evicted_keys: number | null;
+	memory_dataset: number | null;
+	memory_overhead: number | null;
+	memory_scripts: number | null;
+	fragmentation: number | null;
+	commands: CommandStat[];
+	keyspace: DbKeys[];
+}
+
+export interface CommandStat {
+	name: string;
+	calls: number;
+	usec_per_call: number;
+	failed_calls: number;
+	rejected_calls: number;
+	p50_us: number | null;
+	p99_us: number | null;
+	p999_us: number | null;
+}
+
+export interface DbKeys {
+	db: number;
+	keys: number;
+	expires: number | null;
+}
+
+/** Um comando lento, com os argumentos já cortados pelo Rust. */
+export interface SlowEntry {
+	id: number;
+	at_s: number;
+	duration_us: number;
+	command: string[];
+	client: string | null;
+}
+
+/** Lê `INFO` do host. Não vai ao log a cada leitura — só a queda e a volta. */
+export function serverInfo(hostId: string): Promise<InfoSample> {
+	return invoke("cmd_server_info", { hostId });
+}
+
+/** Os últimos comandos lentos. `null`: o servidor não informa. */
+export function slowlog(hostId: string): Promise<SlowEntry[] | null> {
+	return invoke("cmd_slowlog", { hostId });
+}
+
 /** Refaz o índice de busca. Não emite andamento: corre em segundo plano. */
 export function rescan(hostId: string, db: number): Promise<ScanReport> {
 	return invoke("cmd_rescan", { hostId, db });
