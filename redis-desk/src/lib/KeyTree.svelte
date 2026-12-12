@@ -14,7 +14,7 @@
 	import { untrack } from "svelte";
 	import { SvelteMap, SvelteSet } from "svelte/reactivity";
 	import { errorMessage, loadMoreChildren, treeLevel, type Branch } from "$lib/api";
-	import { numero } from "$lib/formato";
+	import { contagemEstimada, numero } from "$lib/formato";
 	import { t } from "$lib/i18n.svelte";
 	import { teclaDeMarcar } from "$lib/plataforma";
 
@@ -42,6 +42,12 @@
 		/** Filtra o que já está aberto. Vazio mostra tudo. */
 		filter: string;
 		/**
+		 * `total ÷ lidas` enquanto a varredura ao vivo corre, para as
+		 * contagens virarem estimativa; `null` quando elas já são exatas
+		 * (varredura acabada, ou a árvore guardada da última vez na tela).
+		 */
+		estimativa?: number | null;
+		/**
 		 * Pede o menu de contexto sobre os prefixos marcados, na posição dada.
 		 *
 		 * Opcional porque a árvore não decide o que vai no menu: quem monta a
@@ -60,6 +66,7 @@
 		selectedKey,
 		onSelect,
 		filter,
+		estimativa = null,
 		onPrefixMenu,
 		onKeyMenu,
 	}: Props = $props();
@@ -576,7 +583,7 @@
 							</span>
 							<span class="rotulo">{branch.label}</span>
 							{#if branch.leaf_key === null}
-								<span class="contagem mono">{numero(branch.count)}</span>
+								<span class="contagem mono">{contagemEstimada(branch.count, estimativa)}</span>
 							{/if}
 						</button>
 					{:else if linha.papel === "cortado" && linha.prefixo}

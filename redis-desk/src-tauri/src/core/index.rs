@@ -95,6 +95,11 @@ pub enum IndexError {
 
     #[error(transparent)]
     Conn(#[from] ConnError),
+
+    #[error(
+        "o banco tem {keys} chaves; o índice de busca dentro dos valores só é montado até {limit} — acima disso, ler o valor de cada chave pesaria no servidor por horas"
+    )]
+    TooManyKeys { keys: u64, limit: u64 },
 }
 
 /// Mapeia o erro da abertura compartilhada (`core::sqlite::open_shared`)
@@ -157,7 +162,21 @@ CREATE TABLE IF NOT EXISTS scan_report (
     duration_ms INTEGER NOT NULL,
     PRIMARY KEY (host_id, db)
 );
+CREATE TABLE IF NOT EXISTS tree_cache (
+    host_id TEXT NOT NULL,
+    db INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (host_id, db)
+);
 ";
+
+/// Acima de quantas chaves o índice de valores se recusa a ser montado.
+///
+/// Montá-lo lê o VALOR de cada chave. Num banco de 7 milhões de chaves, a
+/// 750 ms de distância, isso são dias de leitura contínua contra produção —
+/// com tudo acumulado na memória antes da gravação. Recusar com um motivo
+/// claro é melhor do que começar algo que não termina.
+pub const MAX_INDEXED_KEYS: u64 = 200_000;
 
 pub struct Index {
     conn: Mutex<Connection>,
@@ -201,6 +220,19 @@ impl Index {
         progress: impl Fn(ScanProgress),
     ) -> Result<ScanReport> {
         let started = Instant::now();
+        // Antes de qualquer `SCAN`: o `scan_all` abaixo já pede três
+        // comandos por chave, e num banco grande demais nem ele deve correr.
+        let keys_now: u64 = pool
+            .with_retry(host, db, pw, |mut conn| async move {
+                redis::cmd("DBSIZE").query_async::<u64>(&mut conn).await
+            })
+            .await?;
+        if keys_now > MAX_INDEXED_KEYS {
+            return Err(IndexError::TooManyKeys {
+                keys: keys_now,
+                limit: MAX_INDEXED_KEYS,
+            });
+        }
         let metas = scan_all(pool, host, pw, db).await?;
         let total = metas.len() as u64;
         progress(ScanProgress {
@@ -297,6 +329,31 @@ impl Index {
             finished_at,
             duration_ms,
         })
+    }
+
+    /// Guarda a árvore de prefixos de (host_id, db), já em bytes (ver
+    /// `KeyTrie::exportar`), trocando a anterior.
+    pub fn save_tree(&self, host_id: &str, db: u8, data: &[u8]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tree_cache (host_id, db, data) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(host_id, db) DO UPDATE SET data = excluded.data",
+            params![host_id, db as i64, data],
+        )?;
+        Ok(())
+    }
+
+    /// A árvore guardada de (host_id, db), se houver.
+    pub fn load_tree(&self, host_id: &str, db: u8) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock().unwrap();
+        let data = conn
+            .query_row(
+                "SELECT data FROM tree_cache WHERE host_id = ?1 AND db = ?2",
+                params![host_id, db as i64],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        Ok(data)
     }
 
     /// O relatório da última `rescan` bem-sucedida para (host_id, db), ou

@@ -120,6 +120,7 @@ test("um retrato de outro host não entra na árvore deste", async () => {
 			total_estimate: 1,
 			root: [],
 			done: false,
+			cached_at: null,
 			...partes,
 		};
 	}
@@ -146,4 +147,51 @@ test("um retrato de outro host não entra na árvore deste", async () => {
 	// E o retrato do par aberto entra normalmente.
 	entregar!(retrato({ root: [galho] }));
 	expect(await screen.findByText("producao")).toBeInTheDocument();
+});
+
+test("durante a primeira varredura, as contagens já aparecem estimadas", async () => {
+	let entregar: ((retrato: TreeProgress) => void) | null = null;
+	vi.mocked(onTreeProgress).mockImplementation(async (handler) => {
+		entregar = handler;
+		return () => {};
+	});
+	render(Workspace, { props: { host: host(), falhaConexao: null } });
+	await waitFor(() => expect(entregar).not.toBeNull());
+
+	// 1.000 lidas de 7,2 milhões: o "scheduler" visto 40 vezes vale ~4% do
+	// banco, e é isso que a pessoa precisa ver no primeiro segundo.
+	entregar!({
+		host_id: "h1",
+		db: 0,
+		scanned: 1_000,
+		total_estimate: 7_215_120,
+		root: [{ label: "scheduler", full_prefix: "scheduler:", count: 40, leaf_key: null }],
+		done: false,
+		cached_at: null,
+	});
+	expect(await screen.findByText("≈ 290.000")).toBeInTheDocument();
+});
+
+test("a árvore guardada aparece exata, com a idade, enquanto a nova corre", async () => {
+	let entregar: ((retrato: TreeProgress) => void) | null = null;
+	vi.mocked(onTreeProgress).mockImplementation(async (handler) => {
+		entregar = handler;
+		return () => {};
+	});
+	render(Workspace, { props: { host: host(), falhaConexao: null } });
+	await waitFor(() => expect(entregar).not.toBeNull());
+
+	entregar!({
+		host_id: "h1",
+		db: 0,
+		scanned: 1_000,
+		total_estimate: 7_215_120,
+		root: [{ label: "scheduler", full_prefix: "scheduler:", count: 293_434, leaf_key: null }],
+		done: false,
+		cached_at: Date.now() - 2 * 60 * 60 * 1000,
+	});
+	// Exata: é a contagem de quando ela terminou, não uma amostra.
+	expect(await screen.findByText("293.434")).toBeInTheDocument();
+	expect(screen.queryByText(/≈/)).not.toBeInTheDocument();
+	expect(screen.getByText(/Árvore guardada há 2 h/)).toBeInTheDocument();
 });

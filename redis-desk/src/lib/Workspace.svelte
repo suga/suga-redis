@@ -26,6 +26,7 @@
 		enumeratePrefix,
 		errorMessage,
 		isApiError,
+		MAX_INDEXED_KEYS,
 		listDbs,
 		onBulkBackupProgress,
 		onBulkDeleteProgress,
@@ -147,6 +148,12 @@
 	 * índice por "atualizando…" até o relatório novo chegar.
 	 */
 	let atualizandoIndice = $state(false);
+	/**
+	 * O banco passou do teto do índice de busca nos valores. Não é erro: é a
+	 * resposta certa para um banco grande demais, e a linha do índice diz
+	 * isso em vez de "não foi possível".
+	 */
+	let indiceGrandeDemais = $state(false);
 	let erro = $state("");
 	let criando = $state(false);
 	/** Escrita de chave única recusada em produção, esperando confirmação. */
@@ -307,6 +314,19 @@
 		};
 	});
 
+	/**
+	 * `total ÷ lidas` enquanto a varredura AO VIVO corre — é o que faz a
+	 * árvore mostrar "≈ 290 mil" no primeiro segundo em vez de um número
+	 * que só cresce por minutos (ver `contagemEstimada`). `null` quando a
+	 * contagem já é exata: varredura acabada, ou a árvore guardada da
+	 * última vez na tela (`cached_at`), que é exata para o instante dela.
+	 */
+	let estimativa = $derived(
+		lendo && lendo.cached_at === null && lendo.scanned > 0 && lendo.total_estimate > lendo.scanned
+			? lendo.total_estimate / lendo.scanned
+			: null,
+	);
+
 	/** Quanto da leitura já veio, de 0 a 100. */
 	let porcentagem = $derived(
 		lendo && lendo.total_estimate > 0
@@ -339,9 +359,10 @@
 		// carregam geração — voltam ao repouso aqui, no banco novo.
 		varrendo = false;
 		atualizandoIndice = false;
+		indiceGrandeDemais = false;
 		selecionada = null;
 		raiz = [];
-		lendo = { scanned: 0, total_estimate: 0, root: [], done: false };
+		lendo = { scanned: 0, total_estimate: 0, root: [], done: false, cached_at: null };
 
 		const minhaGeracao = ++geracaoIndice;
 		const minhaVarredura = ++geracaoArvore;
@@ -448,7 +469,7 @@
 		// chaves que sumiram — e isso é a varredura de nomes, não o índice
 		// de valores. É ela que alimenta a barra de progresso (`lendo`, por
 		// `onTreeProgress`), a mesma que aparece ao abrir um banco.
-		lendo = { scanned: 0, total_estimate: 0, root: [], done: false };
+		lendo = { scanned: 0, total_estimate: 0, root: [], done: false, cached_at: null };
 		try {
 			await scanTree(host.id, db);
 		} catch (err) {
@@ -478,7 +499,11 @@
 			relatorio = novoRelatorio;
 		} catch (err) {
 			if (minhaGeracao !== geracaoIndice) return;
-			erro = errorMessage(err);
+			if (isApiError(err) && err.kind === "index_too_big") {
+				indiceGrandeDemais = true;
+			} else {
+				erro = errorMessage(err);
+			}
 		} finally {
 			if (minhaGeracao === geracaoIndice) atualizandoIndice = false;
 		}
@@ -897,6 +922,8 @@
 						{t("varredura.semTotal")}
 					{:else if atualizandoIndice}
 						{t("indice.atualizando")}
+					{:else if indiceGrandeDemais}
+						{t("indice.grandeDemais", { limite: numero(MAX_INDEXED_KEYS) })}
 					{:else if relatorio}
 						{t("indice.idade", {
 							quando: haQuantoTempo(
@@ -941,7 +968,15 @@
 		{#if lendo}
 			<div class="lendo" data-testid="lendo">
 				<p class="lendo-linha">
-					{t("leitura.emSegundoPlano")}
+					{#if lendo.cached_at !== null}
+						{t("leitura.atualizandoGuardada", {
+							quando: haQuantoTempo(
+								Math.max(0, Math.round((Date.now() - lendo.cached_at) / 1000)),
+							),
+						})}
+					{:else}
+						{t("leitura.emSegundoPlano")}
+					{/if}
 					{#if lendo.total_estimate > 0}
 						<span class="mono">
 							{porcentagem}% ({numero(lendo.scanned)} de {numero(lendo.total_estimate)})
@@ -970,6 +1005,7 @@
 				selectedKey={selecionada}
 				onSelect={(key) => (selecionada = key)}
 				filter={filtro}
+				{estimativa}
 				onPrefixMenu={(prefixos, x, y) => (menu = { x, y, alvo: { tipo: "prefixos", prefixos } })}
 				onKeyMenu={(chave, x, y) => (menu = { x, y, alvo: { tipo: "chave", chave } })}
 			/>

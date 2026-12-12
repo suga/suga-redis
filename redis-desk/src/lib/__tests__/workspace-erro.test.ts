@@ -9,6 +9,7 @@ vi.mock("$lib/api", async (importOriginal) => ({
 	// esquece um export novo mata o primeiro teste que montar o diálogo,
 	// com uma mensagem que não tem nada a ver com o que ele testava.
 	MAX_BACKUP_BYTES: (await importOriginal<typeof import("$lib/api")>()).MAX_BACKUP_BYTES,
+	MAX_INDEXED_KEYS: (await importOriginal<typeof import("$lib/api")>()).MAX_INDEXED_KEYS,
 	errorMessage: (err: unknown) => String(err),
 	textBytes: (text: string) => ({ text, base64: null, truncated: false }),
 	isApiError: (err: unknown) =>
@@ -424,4 +425,21 @@ test("Varrer de novo mostra a barra de progresso da varredura", async () => {
 
 	arvoreEmVoo.resolve();
 	rescanEmVoo.resolve({ keys: 0, bytes: 0, took_ms: 1 });
+});
+
+test("banco grande demais para o índice: a linha diz que está desligado, não que falhou", async () => {
+	indice.mockImplementation(async () => null);
+	varredura.mockImplementation(async () => {
+		throw { kind: "index_too_big", message: "o banco tem 7215120 chaves" };
+	});
+
+	render(Workspace, { props: { host: host(), falhaConexao: null } });
+	await waitFor(() => expect(screen.getByText(/nunca varrido/)).toBeInTheDocument());
+
+	await fireEvent.click(screen.getByRole("button", { name: "Varrer de novo" }));
+
+	expect(
+		await screen.findByText(/desligado neste banco \(mais de 200\.000 chaves\)/),
+	).toBeInTheDocument();
+	expect(screen.queryByText(/7215120/)).not.toBeInTheDocument();
 });

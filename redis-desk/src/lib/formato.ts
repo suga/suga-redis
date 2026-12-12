@@ -42,6 +42,39 @@ export function numero(valor: number): string {
 }
 
 /**
+ * Abaixo de quantas chaves VISTAS uma contagem não vira estimativa.
+ *
+ * Com poucas ocorrências na amostra, multiplicar pelo fator erra feio: um
+ * prefixo de 3 chaves visto uma vez no primeiro lote viraria "≈ 1.400".
+ * Com 20, o erro típico de uma amostra aleatória fica perto de 20%.
+ */
+export const MINIMO_PARA_ESTIMAR = 20;
+
+/**
+ * A contagem de um galho enquanto a varredura ainda corre.
+ *
+ * O `SCAN` devolve as chaves numa ordem que, para o NOME delas, é
+ * praticamente aleatória (a ordem dos baldes da tabela de hash). Por isso
+ * o que já foi lido é uma amostra do banco, e `vistas × total ÷ lidas`
+ * estima o galho inteiro muito antes de a leitura acabar. `fator` é esse
+ * `total ÷ lidas`; `null` quando a contagem já é exata.
+ *
+ * - fator `null`: o número exato, como sempre foi;
+ * - poucas vistas: o que foi visto com um "+", porque é um piso e não uma
+ *   estimativa — dizer "≈" ali seria inventar;
+ * - o resto: "≈" e dois algarismos significativos, porque mais do que isso
+ *   seria uma precisão que a amostra não tem.
+ */
+export function contagemEstimada(vistas: number, fator: number | null): string {
+	if (fator === null || fator <= 1) return numero(vistas);
+	if (vistas < MINIMO_PARA_ESTIMAR) return `${numero(vistas)}+`;
+	const bruto = vistas * fator;
+	const casas = Math.max(0, Math.floor(Math.log10(bruto)) - 1);
+	const redondo = Math.round(bruto / 10 ** casas) * 10 ** casas;
+	return `≈ ${numero(redondo)}`;
+}
+
+/**
  * Parte `snippet` nos três pedaços em volta do acerto.
  *
  * `start` e `len` vêm do Rust em BYTES de UTF-8, e uma string de JavaScript

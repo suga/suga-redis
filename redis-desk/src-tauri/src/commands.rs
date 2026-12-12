@@ -136,6 +136,7 @@ impl CommandError {
             CommandError::Conn(ConnError::Auth { .. }) => "auth",
             CommandError::Conn(ConnError::ClusterSingleDb { .. }) => "cluster_single_db",
             CommandError::Conn(ConnError::KeyGone(_)) => "key_gone",
+            CommandError::Index(IndexError::TooManyKeys { .. }) => "index_too_big",
             CommandError::Conn(ConnError::NotEditable { .. }) => "not_editable",
             CommandError::Conn(ConnError::Ambiguous { .. }) => "ambiguous",
             CommandError::Conn(ConnError::Protocol(_)) => "protocol",
@@ -236,6 +237,14 @@ pub struct AppState {
     /// clique custaria uma varredura do banco inteiro, porque o `MATCH` do
     /// `SCAN` não encurta o trabalho do Redis — só filtra o que volta.
     pub trees: Mutex<TreeCache>,
+    /// A varredura NOVA de cada (host, banco) que ainda corre por trás de
+    /// uma árvore já mostrada (ver `scan_tree`).
+    ///
+    /// Mora fora de `trees` porque a tela continua lendo a árvore antiga
+    /// enquanto ela corre; mora num mapa, e não só na tarefa, porque apagar
+    /// ou restaurar chaves no meio do caminho precisa alcançar as DUAS —
+    /// senão a chave apagada volta quando a nova toma o lugar da antiga.
+    pub fresh_trees: Mutex<TreeCache>,
     /// As contagens de prefixo já feitas e ainda não confirmadas, por id.
     ///
     /// É aqui que a lista de nomes mora entre `enumerate_prefix` e
@@ -307,6 +316,7 @@ impl AppState {
             history: History::open(&db_path)?,
             approvals: Arc::new(ApprovalQueue::new()),
             trees: Mutex::new(TreeCache::new()),
+            fresh_trees: Mutex::new(TreeCache::new()),
             enumerations: Mutex::new(HashMap::new()),
             deletions: Mutex::new(HashMap::new()),
             scans: Mutex::new(HashMap::new()),
@@ -516,6 +526,14 @@ pub fn disconnect(state: &AppState, host_id: &str) -> Result<()> {
         .lock()
         .unwrap()
         .retain(|(id, _db), _tree| id != host_id);
+    // A varredura em andamento confere este mapa antes de tomar o lugar da
+    // árvore mostrada: sem a entrada, ela termina sem reabrir um host que a
+    // pessoa já fechou.
+    state
+        .fresh_trees
+        .lock()
+        .unwrap()
+        .retain(|(id, _db), _tree| id != host_id);
     forget_bulk_state(state, host_id);
     Ok(())
 }
@@ -552,12 +570,20 @@ pub async fn list_dbs(state: &AppState, host_id: &str) -> Result<Vec<(u8, u64)>>
 
 /// Varre o (host, banco) UMA vez e guarda a árvore de prefixos.
 ///
-/// A árvore entra no cache ANTES de a varredura começar e é preenchida
-/// enquanto ela corre: é isso que deixa a pessoa abrir um galho no meio do
-/// caminho, com o que já chegou, em vez de esperar o banco inteiro.
+/// Dois caminhos, conforme exista algo a mostrar enquanto a varredura corre:
 ///
-/// `snapshot` é chamado ao longo da varredura com a raiz parcial, para a
-/// tela mostrar os prefixos e as contagens crescendo.
+/// - **Já há uma árvore terminada** — em memória (um "Varrer de novo") ou
+///   guardada em disco de uma abertura anterior. Ela vai para a tela NA
+///   HORA, exata e com a idade dela, e continua sendo a que responde a
+///   `tree_level`. A varredura nova enche uma trie à parte e só toma o
+///   lugar da antiga quando termina. Num banco de milhões de chaves, é isto
+///   que faz abrir levar milissegundos em vez de minutos.
+/// - **Não há nada** (primeira vez neste banco). A trie nova entra no cache
+///   antes de a varredura começar e é preenchida enquanto ela corre: dá
+///   para abrir um galho com o que já chegou, e a tela estima as contagens
+///   a partir da amostra.
+///
+/// Ao terminar, a árvore nova é guardada em disco para a próxima abertura.
 pub async fn scan_tree(
     state: &AppState,
     host_id: &str,
@@ -567,14 +593,82 @@ pub async fn scan_tree(
     match state.host_and_password(host_id) {
         Ok((host, pw)) => {
             registrar(state, "scan_tree", host_id, Some(&host), Some(db), async {
-                let trie = Arc::new(Mutex::new(KeyTrie::new()));
-                state
+                let chave = (host_id.to_string(), db);
+                let vitrine = arvore_para_mostrar(state, &chave);
+                let fresca = Arc::new(Mutex::new(KeyTrie::new()));
+
+                if let Some(vitrine) = &vitrine {
+                    state
+                        .fresh_trees
+                        .lock()
+                        .unwrap()
+                        .insert(chave.clone(), fresca.clone());
+                    // A trava sai ANTES de o retrato ir embora: quem o recebe
+                    // pode querer abrir um galho — ler esta mesma árvore —
+                    // e uma trava segurada aqui o deixaria esperando por si.
+                    let primeiro = {
+                        let v = vitrine.lock().unwrap();
+                        ScanSnapshot {
+                            scanned: 0,
+                            total_estimate: v.keys(),
+                            root: v.level("").map(|n| n.children).unwrap_or_default(),
+                            done: false,
+                            cached_at: v.feita_em,
+                        }
+                    };
+                    snapshot(primeiro);
+                } else {
+                    state
+                        .trees
+                        .lock()
+                        .unwrap()
+                        .insert(chave.clone(), fresca.clone());
+                }
+
+                // A troca acontece DENTRO do retrato final, antes de ele ir
+                // para a tela: a tela, ao recebê-lo, relê os galhos abertos,
+                // e eles têm que vir já da árvore nova.
+                let ao_retratar = |retrato: ScanSnapshot| {
+                    if retrato.done && vitrine.is_some() {
+                        trocar_pela_fresca(state, &chave, &fresca);
+                    }
+                    snapshot(retrato);
+                };
+                let resultado = scan_trie(
+                    &state.pool,
+                    &host,
+                    pw.as_deref(),
+                    db,
+                    &fresca,
+                    vitrine.as_deref(),
+                    ao_retratar,
+                )
+                .await;
+
+                if vitrine.is_some() {
+                    let mut frescas = state.fresh_trees.lock().unwrap();
+                    if frescas.get(&chave).is_some_and(|t| Arc::ptr_eq(t, &fresca)) {
+                        frescas.remove(&chave);
+                    }
+                }
+                resultado?;
+
+                // Só guarda se ainda for a árvore de verdade deste par: uma
+                // varredura que perdeu a vez (outra mais nova, desconectar)
+                // não sobrescreve a cópia em disco.
+                let e_a_atual = state
                     .trees
                     .lock()
                     .unwrap()
-                    .insert((host_id.to_string(), db), trie.clone());
-
-                scan_trie(&state.pool, &host, pw.as_deref(), db, &trie, snapshot).await?;
+                    .get(&chave)
+                    .is_some_and(|t| Arc::ptr_eq(t, &fresca));
+                if e_a_atual {
+                    let bytes = fresca.lock().unwrap().exportar();
+                    // Guardar é conveniência para a PRÓXIMA abertura; uma
+                    // falha aqui não pode virar erro de uma varredura que
+                    // deu certo e já está na tela.
+                    let _ = state.index.save_tree(host_id, db, &bytes);
+                }
                 Ok(())
             })
             .await
@@ -585,6 +679,46 @@ pub async fn scan_tree(
             })
             .await
         }
+    }
+}
+
+/// A árvore que pode ficar na tela enquanto uma varredura nova corre: a
+/// TERMINADA que já está em memória ou, na falta dela, a guardada em disco
+/// (que passa a morar em memória a partir daqui). Uma árvore pela metade não
+/// serve — não tem idade, e as contagens dela não são de instante nenhum.
+fn arvore_para_mostrar(state: &AppState, chave: &(String, u8)) -> Option<Arc<Mutex<KeyTrie>>> {
+    let em_memoria = state.trees.lock().unwrap().get(chave).cloned();
+    if let Some(trie) = em_memoria
+        && trie.lock().unwrap().feita_em.is_some()
+    {
+        return Some(trie);
+    }
+    let bytes = state.index.load_tree(&chave.0, chave.1).ok().flatten()?;
+    let trie = Arc::new(Mutex::new(KeyTrie::importar(&bytes)?));
+    state
+        .trees
+        .lock()
+        .unwrap()
+        .insert(chave.clone(), trie.clone());
+    Some(trie)
+}
+
+/// Põe a varredura nova no lugar da árvore mostrada — se ela ainda for a
+/// varredura em andamento deste par. Outra mais nova, ou um desconectar no
+/// meio do caminho, tiram a entrada de `fresh_trees`, e aí esta não troca.
+fn trocar_pela_fresca(state: &AppState, chave: &(String, u8), fresca: &Arc<Mutex<KeyTrie>>) {
+    let ainda_vale = state
+        .fresh_trees
+        .lock()
+        .unwrap()
+        .get(chave)
+        .is_some_and(|t| Arc::ptr_eq(t, fresca));
+    if ainda_vale {
+        state
+            .trees
+            .lock()
+            .unwrap()
+            .insert(chave.clone(), fresca.clone());
     }
 }
 
@@ -705,15 +839,16 @@ fn forget_keys_in_tree<'a>(
     db: u8,
     keys: impl IntoIterator<Item = &'a str>,
 ) {
-    let trie = state
-        .trees
-        .lock()
-        .unwrap()
-        .get(&(host_id.to_string(), db))
-        .cloned();
-    if let Some(trie) = trie {
+    // As duas: a mostrada e a que corre por trás para substituí-la.
+    let chave = (host_id.to_string(), db);
+    let tries: Vec<_> = [&state.trees, &state.fresh_trees]
+        .iter()
+        .filter_map(|mapa| mapa.lock().unwrap().get(&chave).cloned())
+        .collect();
+    let keys: Vec<&str> = keys.into_iter().collect();
+    for trie in tries {
         let mut trie = trie.lock().unwrap();
-        for key in keys {
+        for key in &keys {
             trie.remover(key);
         }
     }
@@ -732,15 +867,16 @@ fn remember_keys_in_tree<'a>(
     db: u8,
     keys: impl IntoIterator<Item = &'a str>,
 ) {
-    let trie = state
-        .trees
-        .lock()
-        .unwrap()
-        .get(&(host_id.to_string(), db))
-        .cloned();
-    if let Some(trie) = trie {
+    // As duas: a mostrada e a que corre por trás para substituí-la.
+    let chave = (host_id.to_string(), db);
+    let tries: Vec<_> = [&state.trees, &state.fresh_trees]
+        .iter()
+        .filter_map(|mapa| mapa.lock().unwrap().get(&chave).cloned())
+        .collect();
+    let keys: Vec<&str> = keys.into_iter().collect();
+    for trie in tries {
         let mut trie = trie.lock().unwrap();
-        for key in keys {
+        for key in &keys {
             trie.inserir(key);
         }
     }
@@ -2128,6 +2264,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_opening_shows_the_saved_tree_at_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut conn = raw_conn().await;
+        let chaves = ["guardada_rs_test:arvore:1", "guardada_rs_test:arvore:2"];
+        for chave in chaves {
+            set_string(&mut conn, chave, "x").await;
+        }
+
+        // Primeira abertura: nada guardado, a raiz é a da varredura ao vivo.
+        let host_id = {
+            let state = AppState::open(dir.path()).unwrap();
+            let host_id = add_host(&state, host_spec(Env::Dev), None).unwrap();
+            let primeiros = std::sync::Mutex::new(Vec::new());
+            scan_tree(&state, &host_id, TEST_DB, |r| primeiros.lock().unwrap().push(r))
+                .await
+                .unwrap();
+            let primeiros = primeiros.into_inner().unwrap();
+            assert!(primeiros.iter().all(|r| r.cached_at.is_none()));
+            host_id
+        };
+
+        // Segunda abertura, outro `AppState` sobre o mesmo diretório — o
+        // app fechado e aberto de novo. O PRIMEIRO retrato já é a árvore
+        // guardada, com idade; o último é a varredura nova.
+        let state = AppState::open(dir.path()).unwrap();
+        let retratos = std::sync::Mutex::new(Vec::new());
+        let galho_durante = std::sync::Mutex::new(None);
+        scan_tree(&state, &host_id, TEST_DB, |r| {
+            if retratos.lock().unwrap().is_empty() {
+                *galho_durante.lock().unwrap() =
+                    tree_level(&state, &host_id, TEST_DB, "guardada_rs_test:");
+            }
+            retratos.lock().unwrap().push(r);
+        })
+        .await
+        .unwrap();
+        for chave in chaves {
+            del(&mut conn, chave).await;
+        }
+
+        let retratos = retratos.into_inner().unwrap();
+        let primeiro = &retratos[0];
+        assert!(primeiro.cached_at.is_some(), "o primeiro retrato tinha que ser o guardado");
+        assert!(
+            primeiro.root.iter().any(|b| b.label == "guardada_rs_test"),
+            "a árvore guardada tinha que trazer o prefixo"
+        );
+        assert!(
+            galho_durante.into_inner().unwrap().is_some(),
+            "abrir um galho tinha que responder da árvore guardada, antes da varredura nova"
+        );
+        let ultimo = retratos.last().unwrap();
+        assert!(ultimo.done && ultimo.cached_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn varrer_de_novo_keeps_the_finished_tree_on_screen() {
+        let (_dir, state) = test_state();
+        let mut conn = raw_conn().await;
+        let chave = "vitrine_rs_test:arvore:1";
+        set_string(&mut conn, chave, "x").await;
+        let host_id = add_host(&state, host_spec(Env::Dev), None).unwrap();
+
+        scan_tree(&state, &host_id, TEST_DB, |_| {}).await.unwrap();
+        let primeira = state
+            .trees
+            .lock()
+            .unwrap()
+            .get(&(host_id.clone(), TEST_DB))
+            .cloned()
+            .unwrap();
+
+        // Durante a segunda varredura, a árvore que responde é a primeira;
+        // no fim, a nova toma o lugar dela.
+        let durante_era_a_primeira = std::sync::Mutex::new(None);
+        scan_tree(&state, &host_id, TEST_DB, |r| {
+            if !r.done && durante_era_a_primeira.lock().unwrap().is_none() {
+                let atual = state
+                    .trees
+                    .lock()
+                    .unwrap()
+                    .get(&(host_id.clone(), TEST_DB))
+                    .cloned()
+                    .unwrap();
+                *durante_era_a_primeira.lock().unwrap() = Some(Arc::ptr_eq(&atual, &primeira));
+            }
+        })
+        .await
+        .unwrap();
+        del(&mut conn, chave).await;
+
+        assert_eq!(durante_era_a_primeira.into_inner().unwrap(), Some(true));
+        let depois = state
+            .trees
+            .lock()
+            .unwrap()
+            .get(&(host_id.clone(), TEST_DB))
+            .cloned()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&depois, &primeira), "no fim, a árvore nova tinha que tomar o lugar");
+        assert!(state.fresh_trees.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_index_too_big_has_its_own_kind() {
+        let err = CommandError::Index(IndexError::TooManyKeys {
+            keys: 7_000_000,
+            limit: crate::core::index::MAX_INDEXED_KEYS,
+        });
+        assert_eq!(err.kind(), "index_too_big");
+    }
+
+    #[tokio::test]
     async fn prod_write_without_confirmation_is_refused() {
         let (_dir, state) = test_state();
         let mut conn = raw_conn().await;
@@ -2501,6 +2750,7 @@ mod tests {
                 total_estimate: 10,
                 root: Vec::new(),
                 done: false,
+                cached_at: None,
             },
         };
 
