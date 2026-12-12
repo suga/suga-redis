@@ -125,6 +125,8 @@ pub fn run() {
             commands::cmd_tree_level,
             commands::cmd_load_more_children,
             commands::cmd_rescan,
+            commands::cmd_server_info,
+            commands::cmd_slowlog,
             commands::cmd_scan_status,
             commands::cmd_read_value,
             commands::cmd_read_value_more,

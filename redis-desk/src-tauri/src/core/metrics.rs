@@ -246,6 +246,64 @@ pub fn parse_slowlog(value: &redis::Value) -> Vec<SlowEntry> {
         .collect()
 }
 
+/// Um erro que veio do SERVIDOR (comando desconhecido, não permitido,
+/// argumento recusado) — e não da conexão. O primeiro quer dizer "este
+/// servidor não faz isso"; o segundo, "não deu para perguntar".
+fn recusado_pelo_servidor(err: &redis::RedisError) -> bool {
+    !(err.is_io_error()
+        || err.is_connection_dropped()
+        || err.is_connection_refusal()
+        || err.is_timeout())
+}
+
+/// Lê `INFO everything` do host, no banco padrão dele. Um servidor que
+/// recuse o argumento (gerenciado, antigo) é perguntado de novo com `INFO`
+/// puro — menos seções, mas alguma coisa.
+pub async fn read_info(
+    pool: &super::conn::Pool,
+    host: &super::config::Host,
+    pw: Option<&str>,
+) -> Result<InfoSample, super::conn::ConnError> {
+    let texto: String = pool
+        .with_retry(host, host.db, pw, |mut conn| async move {
+            match redis::cmd("INFO")
+                .arg("everything")
+                .query_async::<String>(&mut conn)
+                .await
+            {
+                Err(err) if recusado_pelo_servidor(&err) => {
+                    redis::cmd("INFO").query_async::<String>(&mut conn).await
+                }
+                outro => outro,
+            }
+        })
+        .await?;
+    Ok(parse_info(&texto, super::log::now_ms() as i64))
+}
+
+/// Lê os 20 últimos `SLOWLOG`. `Ok(None)` quando o servidor recusa o
+/// comando — o Valkey serverless da AWS faz isso — para a tela dizer "este
+/// servidor não informa" e parar de perguntar.
+pub async fn read_slowlog(
+    pool: &super::conn::Pool,
+    host: &super::config::Host,
+    pw: Option<&str>,
+) -> Result<Option<Vec<SlowEntry>>, super::conn::ConnError> {
+    pool.with_retry(host, host.db, pw, |mut conn| async move {
+        match redis::cmd("SLOWLOG")
+            .arg("GET")
+            .arg(20)
+            .query_async::<redis::Value>(&mut conn)
+            .await
+        {
+            Ok(valor) => Ok(Some(parse_slowlog(&valor))),
+            Err(err) if recusado_pelo_servidor(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
