@@ -246,6 +246,21 @@ pub fn parse_slowlog(value: &redis::Value) -> Vec<SlowEntry> {
         .collect()
 }
 
+/// Sem `INFO keyspace` (o Valkey serverless responde a seção vazia), a
+/// contagem do banco aberto vem do `DBSIZE`, sem prazo de expiração — o
+/// mesmo recuo do seletor de bancos (`Pool::db_sizes`), mas aqui dentro da
+/// leitura de métricas: pela fachada, ele passaria pelo registro de
+/// lentidão e, a 750 ms por ida e volta, encheria a aba Logs.
+pub fn completar_keyspace(amostra: &mut InfoSample, db: u8, dbsize: u64) {
+    if amostra.keyspace.is_empty() {
+        amostra.keyspace.push(DbKeys {
+            db,
+            keys: dbsize,
+            expires: None,
+        });
+    }
+}
+
 /// Um erro que veio do SERVIDOR (comando desconhecido, não permitido,
 /// argumento recusado) — e não da conexão. O primeiro quer dizer "este
 /// servidor não faz isso"; o segundo, "não deu para perguntar".
@@ -278,7 +293,16 @@ pub async fn read_info(
             }
         })
         .await?;
-    Ok(parse_info(&texto, super::log::now_ms() as i64))
+    let mut amostra = parse_info(&texto, super::log::now_ms() as i64);
+    if amostra.keyspace.is_empty() {
+        let dbsize: u64 = pool
+            .with_retry(host, host.db, pw, |mut conn| async move {
+                redis::cmd("DBSIZE").query_async(&mut conn).await
+            })
+            .await?;
+        completar_keyspace(&mut amostra, host.db, dbsize);
+    }
+    Ok(amostra)
 }
 
 /// Lê os 20 últimos `SLOWLOG`. `Ok(None)` quando o servidor recusa o
@@ -342,6 +366,27 @@ mod tests {
         assert_eq!(get.p50_us, Some(0.001));
         assert_eq!(get.p99_us, Some(2.007));
         assert_eq!(get.p999_us, Some(15.039));
+    }
+
+    #[test]
+    fn sem_keyspace_a_contagem_vem_do_dbsize() {
+        let mut a = parse_info("# Server\r\nvalkey_version:8.1.0\r\n", 0);
+        completar_keyspace(&mut a, 0, 7_214_267);
+        assert_eq!(
+            a.keyspace,
+            vec![DbKeys {
+                db: 0,
+                keys: 7_214_267,
+                expires: None
+            }]
+        );
+    }
+
+    #[test]
+    fn com_keyspace_o_dbsize_nao_mexe() {
+        let mut a = parse_info(INFO, 0);
+        completar_keyspace(&mut a, 0, 999);
+        assert_eq!(a.keyspace[0].keys, 3);
     }
 
     #[test]

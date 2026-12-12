@@ -16,6 +16,8 @@ export const INTERVALO_LENTO_MS = 10_000;
 /** 15 minutos a cada 2 s. */
 export const CAPACIDADE_SERIE = 450;
 export const LIMITE_FRAGMENTACAO = 1.5;
+/** O que os gráficos mostram: os últimos 15 minutos antes da leitura mais nova. */
+export const JANELA_MS = 15 * 60 * 1000;
 /** Acima disto entre duas leituras, é um vão, não um intervalo. */
 const VAO_MS = 3 * INTERVALO_COLETA_MS;
 /** "Instável": descartes em mais da metade destas últimas leituras. */
@@ -111,6 +113,17 @@ export class Serie {
 		return this.#pontos;
 	}
 
+	/**
+	 * Os pontos dos últimos `JANELA_MS` antes do mais novo. Depois de uma
+	 * noite com a aba fechada, o anel ainda guarda os minutos de ontem; no
+	 * mesmo eixo, eles esmagariam a leitura de agora num filete.
+	 */
+	janela(): Ponto[] {
+		const fim = this.#pontos.at(-1)?.at;
+		if (fim === undefined) return [];
+		return this.#pontos.filter((p) => p.at >= fim - JANELA_MS);
+	}
+
 	ultimo(): Ponto | undefined {
 		return this.#pontos.at(-1);
 	}
@@ -120,6 +133,25 @@ export class Serie {
 		const janela = this.#pontos.slice(-JANELA_INSTAVEL);
 		return janela.filter((p) => p.descartado).length * 2 > JANELA_INSTAVEL;
 	}
+}
+
+/**
+ * Os hosts com uma leitura em voo. No módulo, e não no painel: sair e voltar
+ * à aba monta um painel NOVO, e com um host travado (uma leitura pode levar
+ * 15 s entre tempo esgotado e nova tentativa) cada volta empilharia mais um
+ * `INFO` no mesmo servidor.
+ */
+const emVoo = new Set<string>();
+
+/** Marca `chave` em voo; `false` se já estava — quem chamou não deve ler. */
+export function comecarLeitura(chave: string): boolean {
+	if (emVoo.has(chave)) return false;
+	emVoo.add(chave);
+	return true;
+}
+
+export function terminarLeitura(chave: string): void {
+	emVoo.delete(chave);
 }
 
 /** Uma série por host, viva enquanto o app estiver aberto. */

@@ -16,13 +16,15 @@
 	import Grafico from "$lib/Grafico.svelte";
 	import { haQuantoTempo, numero } from "$lib/formato";
 	import { idioma, t } from "$lib/i18n.svelte";
-	import { errorMessage, listDbs, serverInfo, slowlog, type InfoSample, type SlowEntry } from "$lib/api";
+	import { errorMessage, serverInfo, slowlog, type SlowEntry } from "$lib/api";
 	import {
 		INTERVALO_COLETA_MS,
 		INTERVALO_LENTO_MS,
 		LIMITE_FRAGMENTACAO,
+		comecarLeitura,
 		maisChamados,
 		serieDe,
+		terminarLeitura,
 	} from "$lib/metricas";
 
 	interface Props {
@@ -39,12 +41,10 @@
 	let versao = $state(0);
 	let erro = $state("");
 	let lentos = $state<SlowEntry[] | null | undefined>(undefined);
-	let bancosRecuo = $state<[number, number][]>([]);
 
 	// ----------------------------------------------------------------- coleta
 
 	let parado = false;
-	let emVoo = false;
 	let relogio: ReturnType<typeof setTimeout> | null = null;
 	let ultimoLento = -Infinity;
 
@@ -57,9 +57,15 @@
 
 	async function ciclo() {
 		relogio = null;
-		if (parado || emVoo || document.visibilityState === "hidden") return;
+		if (parado || document.visibilityState === "hidden") return;
 		const id = hostId;
-		emVoo = true;
+		// A trava é POR HOST, no módulo: um painel remontado com uma leitura
+		// do anterior ainda pendurada não pode começar outra. Quem chegou
+		// tarde só reagenda e tenta no próximo ciclo.
+		if (!comecarLeitura(`info:${id}`)) {
+			agendar();
+			return;
+		}
 		try {
 			const amostra = await serverInfo(id);
 			if (parado || id !== hostId) return;
@@ -68,45 +74,37 @@
 			versao += 1;
 			if (Date.now() - ultimoLento >= INTERVALO_LENTO_MS) {
 				ultimoLento = Date.now();
-				lerDevagar(id, amostra);
+				lerDevagar(id);
 			}
 		} catch (err) {
 			if (!parado && id === hostId) erro = errorMessage(err);
 		} finally {
-			emVoo = false;
+			terminarLeitura(`info:${id}`);
 			agendar();
 		}
 	}
 
-	/** O que é caro ou muda pouco: `SLOWLOG` e o recuo de `DBSIZE`. */
-	function lerDevagar(id: string, amostra: InfoSample) {
-		if (!semSlowlog.has(id)) {
-			slowlog(id)
-				.then((r) => {
-					if (id !== hostId) return;
-					if (r === null) semSlowlog.add(id);
-					lentos = r;
-				})
-				.catch(() => {});
-		} else {
+	/** O que é caro ou muda pouco: `SLOWLOG`, com a mesma trava por host. */
+	function lerDevagar(id: string) {
+		if (semSlowlog.has(id)) {
 			lentos = null;
+			return;
 		}
-		// Sem `INFO keyspace` (o serverless faz isso), a contagem vem do mesmo
-		// recuo que o seletor de bancos usa.
-		if (amostra.keyspace.length === 0) {
-			listDbs(id)
-				.then((r) => {
-					if (id === hostId) bancosRecuo = r;
-				})
-				.catch(() => {});
-		}
+		if (!comecarLeitura(`slowlog:${id}`)) return;
+		slowlog(id)
+			.then((r) => {
+				if (r === null) semSlowlog.add(id);
+				if (id === hostId) lentos = r;
+			})
+			.catch(() => {})
+			.finally(() => terminarLeitura(`slowlog:${id}`));
 	}
 
 	function aoMudarVisibilidade() {
 		if (document.visibilityState === "hidden") {
 			if (relogio !== null) clearTimeout(relogio);
 			relogio = null;
-		} else if (!emVoo && relogio === null) {
+		} else if (relogio === null) {
 			ciclo();
 		}
 	}
@@ -128,7 +126,7 @@
 	// sobe a cada leitura, e é a LEITURA dela aqui (não um `void versao`, que
 	// o compilador descarta — ver `CONTEXTO.md`) que refaz o que depende.
 	let serie = $derived(serieDe(hostId));
-	let pontos = $derived(versao >= 0 ? [...serie.pontos()] : []);
+	let pontos = $derived(versao >= 0 ? serie.janela() : []);
 	let ultimo = $derived(pontos.at(-1));
 	let agora = $derived(ultimo?.amostra);
 	let instavel = $derived(versao >= 0 && serie.instavel());
@@ -176,10 +174,7 @@
 		return partes.map((p) => ({ ...p, pct: (p.valor / total) * 100 }));
 	});
 
-	let bancos = $derived.by(() => {
-		if (agora && agora.keyspace.length > 0) return agora.keyspace;
-		return bancosRecuo.map(([indice, keys]) => ({ db: indice, keys, expires: null }));
-	});
+	let bancos = $derived(agora?.keyspace ?? []);
 	let maiorBanco = $derived(Math.max(1, ...bancos.map((b) => b.keys)));
 
 	function papel(role: string | null): string {

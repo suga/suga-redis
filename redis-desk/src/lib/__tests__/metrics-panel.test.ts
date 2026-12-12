@@ -121,13 +121,31 @@ test("slowlog recusado é perguntado uma vez só", async () => {
 	expect(screen.getByTestId("lentos")).toHaveTextContent("este servidor não informa");
 });
 
-test("keyspace vazio recua para a contagem do seletor de bancos", async () => {
-	info.mockImplementation(async () => amostra({ keyspace: [] }));
-	bancos.mockImplementation(async () => [[0, 7_215_120]]);
+test("a contagem de chaves vem da leitura, sem passar pelo seletor de bancos", async () => {
+	// No serverless o Rust completa o keyspace com o DBSIZE. A tela não
+	// pergunta por fora: `listDbs` passa pelo registro de lentidão e, a
+	// 750 ms por ida e volta, encheria a aba Logs.
+	info.mockImplementation(async () => amostra({ keyspace: [{ db: 0, keys: 7_215_120, expires: null }] }));
 	render(MetricsPanel, { props: { hostId, db: 0 } });
 	await vi.advanceTimersByTimeAsync(0);
-	expect(bancos).toHaveBeenCalled();
 	expect(screen.getByTestId("bancos")).toHaveTextContent("7.215.120");
+	expect(screen.getByTestId("bancos")).toHaveTextContent("este servidor não informa");
+
+	// Nem quando a leitura vem sem keyspace nenhum.
+	info.mockImplementation(async () => amostra({ keyspace: [] }));
+	await vi.advanceTimersByTimeAsync(30_000);
+	expect(bancos).not.toHaveBeenCalled();
+});
+
+test("sair e voltar à aba com o host travado não dispara uma segunda leitura", async () => {
+	info.mockImplementation(() => new Promise(() => {}));
+	lentos.mockImplementation(() => new Promise(() => {}));
+	const primeira = render(MetricsPanel, { props: { hostId, db: 0 } });
+	await vi.advanceTimersByTimeAsync(0);
+	primeira.unmount();
+	render(MetricsPanel, { props: { hostId, db: 0 } });
+	await vi.advanceTimersByTimeAsync(30_000);
+	expect(info).toHaveBeenCalledTimes(1);
 });
 
 test("despejo acende o aviso", async () => {

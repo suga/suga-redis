@@ -3,6 +3,7 @@ import { expect, test } from "vitest";
 import type { InfoSample } from "$lib/api";
 import {
 	CAPACIDADE_SERIE,
+	JANELA_MS,
 	INTERVALO_COLETA_MS,
 	Serie,
 	derivar,
@@ -144,4 +145,13 @@ test("maisChamados ordena e corta", () => {
 		{ nome: "set", porS: 50 },
 		{ nome: "get", porS: 5 },
 	]);
+});
+
+test("a janela mostra só os últimos 15 minutos antes da leitura mais nova", () => {
+	const s = new Serie();
+	for (let i = 0; i < 150; i++) s.registrar(amostra({ at_ms: i * 2000 }));
+	const oitoHorasDepois = 8 * 60 * 60 * 1000;
+	s.registrar(amostra({ at_ms: oitoHorasDepois }));
+	expect(s.janela().map((p) => p.at)).toEqual([oitoHorasDepois]);
+	expect(JANELA_MS).toBe(15 * 60 * 1000);
 });
