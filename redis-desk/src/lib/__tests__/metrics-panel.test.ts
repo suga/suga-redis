@@ -45,6 +45,7 @@ function amostra(partes: Partial<InfoSample> = {}): InfoSample {
 		fragmentation: 1.1,
 		commands: [],
 		keyspace: [{ db: 0, keys: 42, expires: 4 }],
+		read_ms: 12,
 		...partes,
 	};
 }
@@ -181,4 +182,55 @@ test("falha de leitura mostra o erro e mantém o que já tinha", async () => {
 	await vi.advanceTimersByTimeAsync(2000);
 	expect(screen.getByText(/não foi possível conectar/)).toBeInTheDocument();
 	expect(screen.getByTestId("cartao-ops")).toHaveTextContent("120");
+});
+
+/** O que o Valkey serverless da AWS devolve: versão, papel, e o DBSIZE. */
+function minima(partes: Partial<InfoSample> = {}): InfoSample {
+	return amostra({
+		server: "Valkey 8.1",
+		uptime_secs: null,
+		ops_per_sec: null,
+		used_memory: null,
+		maxmemory: null,
+		maxmemory_policy: null,
+		connected_clients: null,
+		blocked_clients: null,
+		input_kbps: null,
+		output_kbps: null,
+		keyspace_hits: null,
+		keyspace_misses: null,
+		expired_keys: null,
+		evicted_keys: null,
+		memory_dataset: null,
+		memory_overhead: null,
+		memory_scripts: null,
+		fragmentation: null,
+		run_id: null,
+		keyspace: [{ db: 0, keys: 7_214_267, expires: null }],
+		read_ms: 740,
+		...partes,
+	});
+}
+
+test("servidor que não expõe métricas: um aviso só, e o que dá para medir daqui", async () => {
+	info.mockImplementation(async () => minima());
+	render(MetricsPanel, { props: { hostId, db: 0 } });
+	await vi.advanceTimersByTimeAsync(0);
+	expect(screen.getByTestId("aviso-limitado")).toHaveTextContent(/CloudWatch/);
+	// Os blocos que só diriam "não informa" saem da tela.
+	expect(screen.queryByTestId("cartao-memoria")).not.toBeInTheDocument();
+	expect(screen.queryByText("Operações por segundo")).not.toBeInTheDocument();
+	// E ficam os que valem para qualquer servidor.
+	expect(screen.getByTestId("cartao-chaves")).toHaveTextContent("7.214.267");
+	expect(screen.getByTestId("cartao-latencia")).toHaveTextContent("740 ms");
+	expect(screen.getByText("Chaves no banco")).toBeInTheDocument();
+	expect(screen.getByText("Latência medida daqui")).toBeInTheDocument();
+});
+
+test("servidor completo também mostra a latência e as chaves ao longo do tempo", async () => {
+	render(MetricsPanel, { props: { hostId, db: 0 } });
+	await vi.advanceTimersByTimeAsync(0);
+	expect(screen.queryByTestId("aviso-limitado")).not.toBeInTheDocument();
+	expect(screen.getByTestId("cartao-latencia")).toHaveTextContent("12 ms");
+	expect(screen.getByText("Chaves no banco")).toBeInTheDocument();
 });

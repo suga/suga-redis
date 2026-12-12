@@ -617,6 +617,8 @@ export interface InfoSample {
 	fragmentation: number | null;
 	commands: CommandStat[];
 	keyspace: DbKeys[];
+	/** Quanto a leitura levou, ida e volta, medido daqui. */
+	read_ms: number | null;
 }
 
 export interface CommandStat {

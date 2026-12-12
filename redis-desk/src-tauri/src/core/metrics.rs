@@ -43,6 +43,11 @@ pub struct InfoSample {
     pub fragmentation: Option<f64>,
     pub commands: Vec<CommandStat>,
     pub keyspace: Vec<DbKeys>,
+    /// Quanto o `INFO` levou, ida e volta, medido daqui. Vale para qualquer
+    /// servidor — inclusive o que não expõe métrica nenhuma — e é o que a
+    /// pessoa sente ao usar o banco. `None` quando a amostra não veio de uma
+    /// leitura (o parsing puro não sabe).
+    pub read_ms: Option<u64>,
 }
 
 /// Uma linha `cmdstat_*`, com os percentis de `latency_percentiles_usec_*`
@@ -179,6 +184,7 @@ pub fn parse_info(text: &str, at_ms: i64) -> InfoSample {
         fragmentation: real("mem_fragmentation_ratio"),
         commands,
         keyspace,
+        read_ms: None,
     }
 }
 
@@ -279,6 +285,7 @@ pub async fn read_info(
     host: &super::config::Host,
     pw: Option<&str>,
 ) -> Result<InfoSample, super::conn::ConnError> {
+    let antes = std::time::Instant::now();
     let texto: String = pool
         .with_retry(host, host.db, pw, |mut conn| async move {
             match redis::cmd("INFO")
@@ -294,6 +301,7 @@ pub async fn read_info(
         })
         .await?;
     let mut amostra = parse_info(&texto, super::log::now_ms() as i64);
+    amostra.read_ms = Some(antes.elapsed().as_millis() as u64);
     if amostra.keyspace.is_empty() {
         let dbsize: u64 = pool
             .with_retry(host, host.db, pw, |mut conn| async move {
@@ -352,6 +360,7 @@ mod tests {
         assert_eq!(a.output_kbps, Some(1.5));
         assert_eq!(a.keyspace_hits, Some(253_530));
         assert_eq!(a.memory_dataset, Some(1_119_728));
+        assert_eq!(a.read_ms, None, "o parsing não sabe quanto a leitura levou");
     }
 
     #[test]

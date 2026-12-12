@@ -151,6 +151,24 @@
 		return `${us < 10 ? us.toFixed(2) : Math.round(us)} µs`;
 	}
 
+	/**
+	 * O servidor respondeu o `INFO` só com versão e papel — o Valkey
+	 * serverless da AWS faz isso, e pedir seção por seção volta vazio. Em vez
+	 * de uma tela de "não informa", um aviso só e o que dá para medir daqui.
+	 */
+	let limitado = $derived(
+		!!agora &&
+			agora.ops_per_sec === null &&
+			agora.used_memory === null &&
+			agora.connected_clients === null,
+	);
+
+	/** As chaves do banco aberto (ou de todos, se o aberto não aparecer). */
+	function chavesDe(a: { keyspace: { db: number; keys: number }[] }): number | null {
+		if (a.keyspace.length === 0) return null;
+		return a.keyspace.find((b) => b.db === db)?.keys ?? a.keyspace.reduce((s, b) => s + b.keys, 0);
+	}
+
 	let despejando = $derived((taxas?.despejadasPorS ?? 0) > 0);
 	let fragmentado = $derived((agora?.fragmentation ?? 0) > LIMITE_FRAGMENTACAO);
 
@@ -211,7 +229,12 @@
 	{#if !agora}
 		{#if !erro}<p class="aguardando">{t("metricas.aguardando")}</p>{/if}
 	{:else}
+		{#if limitado}
+			<p class="aviso" data-testid="aviso-limitado">{t("metricas.limitado")}</p>
+		{/if}
+
 		<div class="cartoes">
+			{#if !limitado}
 			<div class="cartao" data-testid="cartao-ops">
 				<span class="rotulo">{t("metricas.ops")}</span>
 				{#if agora.ops_per_sec !== null}
@@ -253,6 +276,23 @@
 					<span class="nao-informa">{t("metricas.naoInforma")}</span>
 				{/if}
 			</div>
+			{/if}
+			<div class="cartao" data-testid="cartao-chaves">
+				<span class="rotulo">{t("metricas.chaves")}</span>
+				{#if chavesDe(agora) !== null}
+					<span class="valor mono">{numero(chavesDe(agora)!)}</span>
+				{:else}
+					<span class="nao-informa">{t("metricas.naoInforma")}</span>
+				{/if}
+			</div>
+			<div class="cartao" data-testid="cartao-latencia">
+				<span class="rotulo">{t("metricas.latencia")}</span>
+				{#if agora.read_ms !== null}
+					<span class="valor mono">{numero(agora.read_ms)} ms</span>
+				{:else}
+					<span class="nao-informa">{t("metricas.naoInforma")}</span>
+				{/if}
+			</div>
 		</div>
 
 		{#if despejando}
@@ -260,6 +300,21 @@
 		{/if}
 
 		<div class="graficos">
+			<Grafico
+				titulo={t("metricas.graficoChaves")}
+				{tempos}
+				series={[{ rotulo: t("metricas.chaves"), valores: serieDeCampo((p) => chavesDe(p.amostra)), tom: "acao" }]}
+				formatar={compacto}
+				vazio={t("metricas.naoInforma")}
+			/>
+			<Grafico
+				titulo={t("metricas.graficoLatencia")}
+				{tempos}
+				series={[{ rotulo: t("metricas.latencia"), valores: serieDeCampo((p) => p.amostra.read_ms), tom: "suave" }]}
+				formatar={(n) => `${numero(Math.round(n))} ms`}
+				vazio={t("metricas.naoInforma")}
+			/>
+			{#if !limitado}
 			<Grafico
 				titulo={t("metricas.graficoOps")}
 				{tempos}
@@ -306,8 +361,10 @@
 				formatar={compacto}
 				vazio={instavel ? t("metricas.instavel") : t("metricas.naoInforma")}
 			/>
+			{/if}
 		</div>
 
+		{#if !limitado}
 		<section class="bloco">
 			<h3>{t("metricas.comandos")}</h3>
 			{#if instavel}
@@ -359,6 +416,7 @@
 				<p class="aviso" data-testid="aviso-fragmentacao">{t("metricas.avisoFragmentacao")}</p>
 			{/if}
 		</section>
+		{/if}
 
 		<section class="bloco" data-testid="bancos">
 			<h3>{t("metricas.bancos")}</h3>
@@ -384,6 +442,7 @@
 			{/if}
 		</section>
 
+		{#if !(limitado && lentos === null)}
 		<section class="bloco" data-testid="lentos">
 			<h3>{t("metricas.lentos")}</h3>
 			{#if lentos === null}
@@ -403,6 +462,7 @@
 				</ul>
 			{/if}
 		</section>
+		{/if}
 	{/if}
 </section>
 

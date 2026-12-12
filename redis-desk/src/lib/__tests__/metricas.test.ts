@@ -36,6 +36,7 @@ function amostra(partes: Partial<InfoSample> = {}): InfoSample {
 		fragmentation: 1.1,
 		commands: [],
 		keyspace: [],
+		read_ms: 1,
 		...partes,
 	};
 }

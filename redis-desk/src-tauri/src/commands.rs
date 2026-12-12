@@ -2459,6 +2459,10 @@ mod tests {
         assert!(amostra.used_memory.is_some());
         assert!(amostra.server.as_deref().unwrap_or("").starts_with("Redis"));
         assert!(!amostra.commands.is_empty(), "INFO everything traz cmdstat");
+        assert!(
+            amostra.read_ms.is_some(),
+            "a leitura mede quanto levou — é a latência que a aba mostra"
+        );
     }
 
     #[tokio::test]
