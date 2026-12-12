@@ -811,11 +811,9 @@ pub async fn scan_trie(
             // `future::join` sonda na ordem: o `SCAN` sai primeiro (o pedido
             // vai para o socket na primeira sondagem) e o lote anterior entra
             // na trie enquanto a resposta não chega.
-            let (resposta, ()) = futures_util::future::join(
-                pedir_scan(&mut conn, next, count),
-                inserir_e_mostrar,
-            )
-            .await;
+            let (resposta, ()) =
+                futures_util::future::join(pedir_scan(&mut conn, next, count), inserir_e_mostrar)
+                    .await;
             (next, lote) = resposta?;
         }
 
@@ -1438,7 +1436,11 @@ mod tests {
         let volta = KeyTrie::importar(&trie.exportar()).expect("a trie tinha que voltar");
 
         for prefixo in ["", "a:", "a:b:"] {
-            assert_eq!(volta.level(prefixo), trie.level(prefixo), "nível {prefixo:?}");
+            assert_eq!(
+                volta.level(prefixo),
+                trie.level(prefixo),
+                "nível {prefixo:?}"
+            );
         }
         assert_eq!(volta.keys(), trie.keys());
         assert_eq!(volta.feita_em, Some(1_234));
@@ -1557,9 +1559,17 @@ mod tests {
 
             let retratos = std::sync::Mutex::new(Vec::new());
             let trie = std::sync::Mutex::new(KeyTrie::new());
-            scan_trie(&pool, &host, None, host.db, &trie, None, |r: ScanSnapshot| {
-                retratos.lock().unwrap().push(r);
-            })
+            scan_trie(
+                &pool,
+                &host,
+                None,
+                host.db,
+                &trie,
+                None,
+                |r: ScanSnapshot| {
+                    retratos.lock().unwrap().push(r);
+                },
+            )
             .await
             .unwrap();
             let trie = trie.into_inner().unwrap();

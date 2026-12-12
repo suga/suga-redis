@@ -2277,9 +2277,11 @@ mod tests {
             let state = AppState::open(dir.path()).unwrap();
             let host_id = add_host(&state, host_spec(Env::Dev), None).unwrap();
             let primeiros = std::sync::Mutex::new(Vec::new());
-            scan_tree(&state, &host_id, TEST_DB, |r| primeiros.lock().unwrap().push(r))
-                .await
-                .unwrap();
+            scan_tree(&state, &host_id, TEST_DB, |r| {
+                primeiros.lock().unwrap().push(r)
+            })
+            .await
+            .unwrap();
             let primeiros = primeiros.into_inner().unwrap();
             assert!(primeiros.iter().all(|r| r.cached_at.is_none()));
             host_id
@@ -2306,7 +2308,10 @@ mod tests {
 
         let retratos = retratos.into_inner().unwrap();
         let primeiro = &retratos[0];
-        assert!(primeiro.cached_at.is_some(), "o primeiro retrato tinha que ser o guardado");
+        assert!(
+            primeiro.cached_at.is_some(),
+            "o primeiro retrato tinha que ser o guardado"
+        );
         assert!(
             primeiro.root.iter().any(|b| b.label == "guardada_rs_test"),
             "a árvore guardada tinha que trazer o prefixo"
@@ -2363,7 +2368,10 @@ mod tests {
             .get(&(host_id.clone(), TEST_DB))
             .cloned()
             .unwrap();
-        assert!(!Arc::ptr_eq(&depois, &primeira), "no fim, a árvore nova tinha que tomar o lugar");
+        assert!(
+            !Arc::ptr_eq(&depois, &primeira),
+            "no fim, a árvore nova tinha que tomar o lugar"
+        );
         assert!(state.fresh_trees.lock().unwrap().is_empty());
     }
 
