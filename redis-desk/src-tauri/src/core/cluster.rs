@@ -6,6 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use super::conn::node_io_error;
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
@@ -290,7 +291,10 @@ impl Conn {
         match (target, &mut *self) {
             (ScanTarget::Node(addr), Conn::Cluster { conn, .. }) => {
                 let routing = RoutingInfo::SingleNode(ScanTarget::routing(addr));
-                let value = conn.route_command(cmd.clone(), routing).await?;
+                let value = conn
+                    .route_command(cmd.clone(), routing)
+                    .await
+                    .map_err(|err| node_io_error(addr, err))?;
                 Ok(redis::from_redis_value(value.extract_error()?)?)
             }
             _ => cmd.query_async(self).await,
@@ -305,10 +309,10 @@ impl Conn {
     ) -> RedisResult<Vec<Value>> {
         let count = pipe.len();
         match (target, &mut *self) {
-            (ScanTarget::Node(addr), Conn::Cluster { conn, .. }) => {
-                conn.route_pipeline(pipe.clone(), 0, count, ScanTarget::routing(addr))
-                    .await
-            }
+            (ScanTarget::Node(addr), Conn::Cluster { conn, .. }) => conn
+                .route_pipeline(pipe.clone(), 0, count, ScanTarget::routing(addr))
+                .await
+                .map_err(|err| node_io_error(addr, err)),
             _ => self.req_packed_commands(pipe, 0, count).await,
         }
     }

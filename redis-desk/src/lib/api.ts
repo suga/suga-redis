@@ -320,6 +320,14 @@ export interface ApiError {
 		| "unreachable"
 		| "auth"
 		| "cluster_single_db"
+		/** Host em cluster cuja topologia não pôde ser montada. */
+		| "cluster_topology"
+		/** Um nó anunciado pelo cluster que esta máquina não alcança. */
+		| "cluster_node_unreachable"
+		/** A topologia do cluster mudou durante a operação. */
+		| "cluster_moved"
+		/** Defeito do app: comando com chaves de slots diferentes. */
+		| "cross_slot"
 		| "protocol"
 		| "key_gone"
 		/** O banco passou do teto de chaves do índice de busca nos valores. */
@@ -788,6 +796,11 @@ export function logs(): Promise<LogEntry[]> {
 /** Conecta de verdade e devolve o tempo do PING em milissegundos. */
 export function connect(hostId: string): Promise<number> {
 	return invoke("cmd_connect", { hostId });
+}
+
+/** Se o host é cluster e quantos shards tem (1 num host simples). */
+export function topology(hostId: string): Promise<{ cluster: boolean; shards: number }> {
+	return invoke("cmd_topology", { hostId });
 }
 
 /** Encerra a conexão com o host. */

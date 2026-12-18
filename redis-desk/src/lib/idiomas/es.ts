@@ -33,6 +33,7 @@ export const es: Catalogo = {
 	"acao.confirmar": "Confirmar",
 	"acao.aplicando": "Aplicando",
 	"faixa.semHost": "Ningún host abierto",
+	"cluster.rotulo": "clúster · {shards} shards",
 	"atualizacao.falhou": "No se pudo actualizar",
 	"atualizacao.continuaInstalada": "La versión {versao} sigue instalada y funcionando.",
 	"acao.fechar": "Cerrar",

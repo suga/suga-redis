@@ -137,6 +137,10 @@ impl CommandError {
             CommandError::Conn(ConnError::ClusterSingleDb { .. }) => "cluster_single_db",
             CommandError::Conn(ConnError::ClusterTopology { .. }) => "cluster_topology",
             CommandError::Conn(ConnError::ClusterMoved { .. }) => "cluster_moved",
+            CommandError::Conn(ConnError::ClusterNodeUnreachable { .. }) => {
+                "cluster_node_unreachable"
+            }
+            CommandError::Conn(ConnError::CrossSlot) => "cross_slot",
             CommandError::Conn(ConnError::KeyGone(_)) => "key_gone",
             CommandError::Index(IndexError::TooManyKeys { .. }) => "index_too_big",
             CommandError::Conn(ConnError::NotEditable { .. }) => "not_editable",
@@ -523,6 +527,23 @@ pub async fn connect(state: &AppState, host_id: &str) -> Result<u64> {
         }
         Err(err) => registrar(state, "connect", host_id, None, None, async { Err(err) }).await,
     }
+}
+
+/// A forma do servidor, como a tela a mostra na faixa do topo.
+#[derive(Debug, Serialize)]
+pub struct TopologyInfo {
+    pub cluster: bool,
+    pub shards: u32,
+}
+
+/// Se o host é cluster e quantos shards tem. Usa a conexão que o `connect`
+/// acabou de abrir (ou a abre), então não custa uma volta a mais. Fica fora
+/// de `registrar` de propósito: é uma leitura do que já se sabe, e uma linha
+/// de log por conexão só faria barulho.
+pub async fn topology(state: &AppState, host_id: &str) -> Result<TopologyInfo> {
+    let (host, pw) = state.host_and_password(host_id)?;
+    let (cluster, shards) = state.pool.topology(&host, pw.as_deref()).await?;
+    Ok(TopologyInfo { cluster, shards })
 }
 
 /// Desconecta de verdade do host: derruba o socket cacheado no `Pool` e
@@ -1840,6 +1861,14 @@ pub async fn cmd_connect(state: tauri::State<'_, AppState>, host_id: String) -> 
 }
 
 #[tauri::command]
+pub async fn cmd_topology(
+    state: tauri::State<'_, AppState>,
+    host_id: String,
+) -> Result<TopologyInfo> {
+    topology(&state, &host_id).await
+}
+
+#[tauri::command]
 pub fn cmd_disconnect(state: tauri::State<'_, AppState>, host_id: String) -> Result<()> {
     disconnect(&state, &host_id)
 }
@@ -2610,6 +2639,36 @@ mod tests {
             host: "Cluster".to_string(),
         });
         assert_eq!(err.kind(), "cluster_moved");
+    }
+
+    #[test]
+    fn every_new_conn_error_has_a_stable_code() {
+        let cases = [
+            (
+                ConnError::ClusterTopology {
+                    host: "C".to_string(),
+                    detail: "x".to_string(),
+                },
+                "cluster_topology",
+            ),
+            (
+                ConnError::ClusterNodeUnreachable {
+                    host: "C".to_string(),
+                    node: "127.0.0.1:7999".to_string(),
+                },
+                "cluster_node_unreachable",
+            ),
+            (
+                ConnError::ClusterMoved {
+                    host: "C".to_string(),
+                },
+                "cluster_moved",
+            ),
+            (ConnError::CrossSlot, "cross_slot"),
+        ];
+        for (err, code) in cases {
+            assert_eq!(CommandError::Conn(err).kind(), code);
+        }
     }
 
     #[test]

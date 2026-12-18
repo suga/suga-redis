@@ -66,7 +66,25 @@ pub enum ConnError {
          Tente de novo em instantes."
     )]
     ClusterMoved { host: String },
+
+    #[error(
+        "conectou ao cluster \"{host}\", mas não ao nó {node}. O cluster entrega o endereço \
+         interno de cada nó, e esta máquina precisa alcançar todos eles (VPN/rede), \
+         não só o endpoint."
+    )]
+    ClusterNodeUnreachable { host: String, node: String },
+
+    #[error(
+        "o app montou um comando com chaves de slots diferentes no cluster — \
+         isso é um defeito do Suga-Redis, não do banco."
+    )]
+    CrossSlot,
 }
+
+/// Tentativas por comando do cliente de cluster (a biblioteca usa 16, com
+/// espera crescente). Duas bastam para um failover curto e mantêm um nó fora
+/// do ar falhando em segundos.
+const CLUSTER_CLIENT_RETRIES: u32 = 2;
 
 /// Resultado padrão das operações deste módulo.
 pub type Result<T> = std::result::Result<T, ConnError>;
@@ -288,13 +306,9 @@ impl Pool {
                 self.log_connect(host, db, Some(elapsed_ms), Some(detail));
                 Ok(conn)
             }
-            Err(detail) => {
+            Err(err) => {
                 // Nunca cair para o modo simples: ver só um shard e chamar
                 // isso de banco é o erro silencioso que o modo cluster evita.
-                let err = ConnError::ClusterTopology {
-                    host: host.name.clone(),
-                    detail,
-                };
                 self.log_connect(host, db, None, Some(err.to_string()));
                 Err(err)
             }
@@ -303,37 +317,94 @@ impl Pool {
 
     /// Lê a topologia pela conexão simples (`CLUSTER SLOTS`) e abre o
     /// cliente de cluster com o endereço cadastrado, as mesmas credenciais,
-    /// o mesmo TLS (vem do esquema da URL) e os mesmos timeouts. O erro é o
-    /// texto que vai dentro de `ConnError::ClusterTopology`, já sem URL nem
-    /// senha (a do driver é classificada antes de virar texto).
+    /// o mesmo TLS (vem do esquema da URL) e os mesmos timeouts. O texto
+    /// dos erros já vem sem URL nem senha (a do driver é classificada antes
+    /// de virar texto). Falha de IO ao abrir o cliente é um nó anunciado que
+    /// esta máquina não alcança: `ClusterNodeUnreachable`, com o nó nomeado.
     async fn connect_cluster(
         &self,
         host: &Host,
         db: u8,
         password: Option<&str>,
         single: &mut MultiplexedConnection,
-    ) -> std::result::Result<Conn, String> {
+    ) -> Result<Conn> {
+        let topology_error = |detail: String| ConnError::ClusterTopology {
+            host: host.name.clone(),
+            detail,
+        };
         let slots: redis::Value = redis::cmd("CLUSTER")
             .arg("SLOTS")
             .query_async(single)
             .await
-            .map_err(|err| classify(host, err).to_string())?;
-        let topology = parse_cluster_slots(&slots, &host.addr)?;
+            .map_err(|err| topology_error(classify(host, err).to_string()))?;
+        let topology = parse_cluster_slots(&slots, &host.addr).map_err(topology_error)?;
 
+        // Poucas tentativas por comando: o padrão da biblioteca (16, com
+        // espera crescente) deixaria um nó anunciado e fora do ar prender o
+        // app por minutos, muito além do timeout de conexão. Escritas sem
+        // reenvio nem passam por este cliente (ver `run_once`).
         let client = ClusterClientBuilder::new(vec![build_url(host, db, password)])
             .connection_timeout(self.connection_timeout)
             .response_timeout(self.response_timeout)
+            .retries(CLUSTER_CLIENT_RETRIES)
             .build()
-            .map_err(|err| classify(host, err).to_string())?;
-        let conn = client
-            .get_async_connection()
-            .await
-            .map_err(|err| classify(host, err).to_string())?;
+            .map_err(|err| topology_error(classify(host, err).to_string()))?;
+        let mut conn = match client.get_async_connection().await {
+            Ok(conn) => conn,
+            Err(err) if err.is_io_error() => {
+                return Err(self.unreachable_primary(host, password, &topology).await);
+            }
+            Err(err) => return Err(topology_error(classify(host, err).to_string())),
+        };
+
+        // O cliente abre a conexão mesmo com nós anunciados fora do ar e só
+        // reclama quando um comando precisa deles, no meio de uma varredura.
+        // Um `PING` a cada primário agora troca esse erro tardio por um que
+        // nomeia o nó, antes de a pessoa ver qualquer dado.
+        for primary in &topology.primaries {
+            let routing = redis::cluster_routing::RoutingInfo::SingleNode(
+                redis::cluster_routing::SingleNodeRoutingInfo::ByAddress {
+                    host: primary.host.clone(),
+                    port: primary.port,
+                },
+            );
+            if let Err(err) = conn.route_command(redis::cmd("PING"), routing).await {
+                return Err(match classify(host, node_io_error(primary, err)) {
+                    unreachable @ ConnError::ClusterNodeUnreachable { .. } => unreachable,
+                    other => topology_error(other.to_string()),
+                });
+            }
+        }
 
         Ok(Conn::Cluster {
             conn,
             topology: Arc::new(topology),
         })
+    }
+
+    /// O cliente de cluster não diz qual nó falhou; abre uma conexão simples
+    /// a cada primário anunciado, em sequência, e nomeia o primeiro que não
+    /// responde. Se todos respondem (falha passageira), o erro é de topologia.
+    async fn unreachable_primary(
+        &self,
+        host: &Host,
+        password: Option<&str>,
+        topology: &Topology,
+    ) -> ConnError {
+        for primary in &topology.primaries {
+            if let Err(ConnError::ClusterNodeUnreachable { node, .. }) =
+                self.node_connection(host, password, primary).await
+            {
+                return ConnError::ClusterNodeUnreachable {
+                    host: host.name.clone(),
+                    node,
+                };
+            }
+        }
+        ConnError::ClusterTopology {
+            host: host.name.clone(),
+            detail: "não foi possível abrir a conexão com todos os nós".to_string(),
+        }
     }
 
     /// A conexão multiplexada de sempre, com o registro de falha no anel.
@@ -436,6 +507,13 @@ impl Pool {
                         self.drop_host(host);
                         let conn = self.get(host, db, password).await?;
                         operation(conn).await.map_err(|err| classify(host, err))
+                    }
+                    // Nó fora do ar: a topologia guardada pode estar velha.
+                    // Sem retry (o app já nomeou o nó), mas a próxima chamada
+                    // relê tudo.
+                    classified @ ConnError::ClusterNodeUnreachable { .. } => {
+                        self.drop_host(host);
+                        Err(classified)
                     }
                     classified => Err(classified),
                 }
@@ -630,7 +708,16 @@ impl Pool {
             db: 0,
             ..host.clone()
         };
-        let conn = self.connect_single(&node_host, 0, password).await?;
+        let conn = self
+            .connect_single(&node_host, 0, password)
+            .await
+            .map_err(|err| match err {
+                ConnError::Unreachable { .. } => ConnError::ClusterNodeUnreachable {
+                    host: host.name.clone(),
+                    node: node.to_string(),
+                },
+                other => other,
+            })?;
 
         let mut nodes = self.node_connections.lock().unwrap();
         Ok(nodes.entry(key).or_insert(conn).clone())
@@ -765,10 +852,21 @@ fn slot_owner(host: &Host, topology: &Topology, key: &str) -> Result<NodeAddr> {
 /// à parte seria redundante.
 fn classify(host: &Host, err: redis::RedisError) -> ConnError {
     if err.is_io_error() {
+        if let Some(node) = err.detail().and_then(|d| d.strip_prefix(NODE_TAG)) {
+            let node = node.split_once(NODE_END).map_or(node, |(addr, _)| addr);
+            return ConnError::ClusterNodeUnreachable {
+                host: host.name.clone(),
+                node: node.to_string(),
+            };
+        }
         return ConnError::Unreachable {
             host: host.name.clone(),
             detail: err.to_string(),
         };
+    }
+
+    if err.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot) {
+        return ConnError::CrossSlot;
     }
 
     if err.kind() == redis::ErrorKind::AuthenticationFailed {
@@ -790,6 +888,26 @@ fn classify(host: &Host, err: redis::RedisError) -> ConnError {
     }
 
     ConnError::Protocol(err.to_string())
+}
+
+/// Marcas que levam o nó dentro de um `RedisError` de IO até `classify`
+/// (o erro do driver não tem lugar para contexto próprio).
+const NODE_TAG: &str = "\u{1}nó:";
+const NODE_END: char = '\u{2}';
+
+/// Anota num erro de IO o nó para onde a operação foi roteada; `classify`
+/// o devolve como `ClusterNodeUnreachable`. Outros erros passam intactos.
+pub(crate) fn node_io_error(node: &NodeAddr, err: redis::RedisError) -> redis::RedisError {
+    // `ClusterConnectionNotFound`: o cliente de cluster não tem conexão com o
+    // nó pedido (ele não conseguiu abri-la), o que para a pessoa é o mesmo.
+    if !err.is_io_error() && err.kind() != redis::ErrorKind::ClusterConnectionNotFound {
+        return err;
+    }
+    redis::RedisError::from((
+        redis::ErrorKind::Io,
+        "erro de IO no nó",
+        format!("{NODE_TAG}{node}{NODE_END}{err}"),
+    ))
 }
 
 /// Faz o parsing da resposta de `INFO keyspace`, linhas no formato
@@ -1355,6 +1473,109 @@ mod tests {
             id1, id2,
             "run_once deveria ter descartado a conexão morta mesmo sem tentar de novo"
         );
+    }
+
+    // ---- Erros do cluster ----
+
+    #[test]
+    fn classify_maps_crossslot_to_cross_slot() {
+        let host = test_host("Cluster forjado", TEST_PORT);
+        let err = redis::RedisError::from((
+            redis::ErrorKind::Server(redis::ServerErrorKind::CrossSlot),
+            "CROSSSLOT",
+        ));
+        assert!(matches!(classify(&host, err), ConnError::CrossSlot));
+    }
+
+    #[test]
+    fn classify_names_the_node_of_a_routed_io_error() {
+        let host = test_host("Cluster forjado", TEST_PORT);
+        let io = redis::RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "recusou",
+        ));
+        let err = classify(&host, node_io_error(&node(7999), io));
+        match err {
+            ConnError::ClusterNodeUnreachable { host, node } => {
+                assert_eq!(host, "Cluster forjado");
+                assert_eq!(node, "127.0.0.1:7999");
+            }
+            other => panic!("esperava ClusterNodeUnreachable, veio {other:?}"),
+        }
+    }
+
+    /// Um servidor falso que se diz cluster (`INFO cluster`) e anuncia um
+    /// único primário em `announced_port`. Devolve a porta onde escuta.
+    async fn fake_cluster_announcing(announced_port: u16) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut pending: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&chunk[..n]);
+                        // Cada comando é um array de bulk strings ("*N\r\n..."); o
+                        // cliente pode mandar vários de uma vez, e cada um
+                        // pede uma resposta.
+                        let text = String::from_utf8_lossy(&pending).to_string();
+                        pending.clear();
+                        let mut body = String::new();
+                        for command in text.split('*').filter(|c| !c.is_empty()) {
+                            let command = command.to_uppercase();
+                            if command.contains("SLOTS") {
+                                body.push_str(&format!(
+                                    "*1\r\n*3\r\n:0\r\n:16383\r\n*3\r\n$9\r\n127.0.0.1\r\n:{announced_port}\r\n$2\r\nid\r\n"
+                                ));
+                            } else if command.contains("INFO") {
+                                let info = "# Cluster\r\ncluster_enabled:1\r\n";
+                                body.push_str(&format!("${}\r\n{info}\r\n", info.len()));
+                            } else {
+                                body.push_str("+OK\r\n");
+                            }
+                        }
+                        if socket.write_all(body.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn unreachable_announced_node_names_the_node() {
+        let fake = fake_cluster_announcing(7999).await;
+        let pool = Pool::new();
+        let host = test_host("Cluster com nó fora", fake);
+
+        let started = Instant::now();
+        let result = pool.get(&host, 0, None).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "o nó anunciado e inalcançável não pode travar a conexão ({:?})",
+            started.elapsed()
+        );
+        match result {
+            Err(ConnError::ClusterNodeUnreachable { host: name, node }) => {
+                assert_eq!(name, "Cluster com nó fora");
+                assert_eq!(node, "127.0.0.1:7999");
+            }
+            Err(other) => panic!("esperava ClusterNodeUnreachable, veio {other:?}"),
+            Ok(_) => panic!("não devia conectar com um nó anunciado fora do ar"),
+        }
     }
 
     // ---- Escrita sem reenvio no cluster (run_once) ----

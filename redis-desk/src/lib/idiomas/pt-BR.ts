@@ -31,6 +31,7 @@ export const ptBR = {
 	"acao.confirmar": "Confirmar",
 	"acao.aplicando": "Aplicando",
 	"faixa.semHost": "Nenhum host aberto",
+	"cluster.rotulo": "cluster · {shards} shards",
 	"atualizacao.falhou": "Não deu para atualizar",
 	"atualizacao.continuaInstalada": "A versão {versao} continua instalada e funcionando.",
 	"acao.fechar": "Fechar",
