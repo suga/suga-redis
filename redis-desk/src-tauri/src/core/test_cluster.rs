@@ -2,8 +2,9 @@
 // (`scripts/test-redis.sh cluster-up`, portas 7300–7302). Só existe em teste.
 use redis::aio::MultiplexedConnection;
 
-use super::cluster::key_slot;
+use super::cluster::{Conn, Topology, key_slot, parse_cluster_slots};
 use super::config::{Env, Host};
+use super::conn::Pool;
 
 /// Portas dos três primários do cluster de teste, na ordem em que o
 /// `redis-cli --cluster create` os recebe (e, portanto, na ordem dos slots).
@@ -21,6 +22,46 @@ pub fn cluster_host() -> Host {
         tls: false,
         env: Env::Dev,
     }
+}
+
+/// Topologia forjada: cada `(início, fim, porta)` é uma faixa de slots do
+/// primário `127.0.0.1:porta`. Serve para simular uma topologia guardada que
+/// ficou velha (encolhida, donos trocados).
+pub fn topology_of(ranges: &[(i64, i64, u16)]) -> Topology {
+    let bulk = |text: &str| redis::Value::BulkString(text.as_bytes().to_vec());
+    let entries = ranges
+        .iter()
+        .map(|&(start, end, port)| {
+            redis::Value::Array(vec![
+                redis::Value::Int(start),
+                redis::Value::Int(end),
+                redis::Value::Array(vec![
+                    bulk("127.0.0.1"),
+                    redis::Value::Int(i64::from(port)),
+                    bulk("id"),
+                ]),
+            ])
+        })
+        .collect();
+    parse_cluster_slots(&redis::Value::Array(entries), "127.0.0.1").expect("topologia forjada")
+}
+
+/// Troca a topologia guardada no pool por uma "encolhida", só com os dois
+/// primeiros primários: o retrato de antes de um scale-out. A conexão de
+/// cluster em si é a de verdade.
+pub async fn shrink_topology(pool: &Pool, host: &Host) {
+    let Conn::Cluster { conn, .. } = pool.get(host, 0, None).await.unwrap() else {
+        panic!("o cluster de teste tem de ser detectado como cluster");
+    };
+    pool.inject_for_test(
+        host,
+        0,
+        Conn::Cluster {
+            conn,
+            topology: std::sync::Arc::new(topology_of(&[(0, 5460, 7300), (5461, 10922, 7301)])),
+        },
+    );
+    assert_eq!(pool.known_shards(&host.id), Some(2));
 }
 
 /// Conexão direta (sem roteamento de cluster) a um único nó.

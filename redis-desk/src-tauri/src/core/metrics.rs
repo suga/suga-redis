@@ -374,7 +374,7 @@ pub async fn read_info(
     // Cluster: um `INFO` por primário, em sequência, e a soma deles. No
     // modo simples `scan_targets` é `[Default]` e tudo segue como sempre.
     let textos: Vec<String> = pool
-        .with_retry(host, host.db, pw, |mut conn| async move {
+        .with_fresh_topology(host, host.db, pw, |mut conn| async move {
             let mut textos = Vec::new();
             for alvo in conn.scan_targets() {
                 let texto = match conn
@@ -418,7 +418,7 @@ pub async fn read_slowlog(
     host: &super::config::Host,
     pw: Option<&str>,
 ) -> Result<Option<Vec<SlowEntry>>, super::conn::ConnError> {
-    pool.with_retry(host, host.db, pw, |mut conn| async move {
+    pool.with_fresh_topology(host, host.db, pw, |mut conn| async move {
         let alvos = conn.scan_targets();
         let cluster = conn.is_cluster();
         // (posição no log do próprio nó, entrada): o `at_s` é em segundos, e
@@ -660,6 +660,27 @@ mod tests {
         // Um run_id por primário.
         assert_eq!(info.run_id.unwrap().split(',').count(), 3);
         wipe_prefix(prefix).await;
+    }
+
+    /// Métricas também são varredura completa: a topologia é relida antes.
+    #[tokio::test]
+    async fn read_info_and_slowlog_reread_the_topology_first() {
+        use crate::core::test_cluster::*;
+        let pool = crate::core::conn::Pool::new();
+        let mut host = cluster_host();
+        host.id = "cluster-metricas-fresca".to_string();
+
+        shrink_topology(&pool, &host).await;
+        let info = read_info(&pool, &host, None).await.unwrap();
+        assert_eq!(
+            info.run_id.unwrap().split(',').count(),
+            3,
+            "um INFO por primário"
+        );
+
+        shrink_topology(&pool, &host).await;
+        read_slowlog(&pool, &host, None).await.unwrap();
+        assert_eq!(pool.known_shards(&host.id), Some(3));
     }
 
     #[tokio::test]

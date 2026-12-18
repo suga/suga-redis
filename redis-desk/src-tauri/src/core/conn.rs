@@ -252,6 +252,11 @@ impl Pool {
     /// Só para teste: põe uma conexão já montada no mapa.
     #[cfg(test)]
     pub(crate) fn inject_for_test(&self, host: &Host, db: u8, conn: Conn) {
+        // Como `get` faz ao abrir: o mapa de shards acompanha a `Conn`.
+        self.shards_seen
+            .lock()
+            .unwrap()
+            .insert(host.id.clone(), conn.shards());
         self.connections
             .lock()
             .unwrap()
@@ -518,6 +523,95 @@ impl Pool {
                     classified => Err(classified),
                 }
             }
+        }
+    }
+
+    /// `with_retry` para uma varredura completa (árvore, busca, exclusão em
+    /// massa, métricas): antes, relê a topologia do cluster (spec §3, "a
+    /// lista de primários é lida no início da varredura"). Sem isso, um shard
+    /// novo ficaria de fora em silêncio — o cliente de cluster segue `MOVED`
+    /// sozinho, então quase nunca há um erro que force a releitura. No modo
+    /// simples é o `with_retry` de sempre.
+    pub(crate) async fn with_fresh_topology<T, F, Fut>(
+        &self,
+        host: &Host,
+        db: u8,
+        password: Option<&str>,
+        operation: F,
+    ) -> Result<T>
+    where
+        F: Fn(Conn) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, redis::RedisError>>,
+    {
+        self.refresh_before_scan(host, db, password).await?;
+        self.with_retry(host, db, password, operation).await
+    }
+
+    /// Manda `CLUSTER SLOTS` pela conexão de cluster guardada e compara com a
+    /// topologia dela. Mesmos primários e mesmas faixas: nada muda. Só as
+    /// faixas mudaram: troca a topologia guardada. Primários diferentes (shard
+    /// novo, failover com outro endereço) ou nenhum nó respondeu: descarta
+    /// tudo do host e reconecta — o cliente de cluster precisa conhecer o nó
+    /// novo, e a reconexão dá o erro certo se algum não responde.
+    async fn refresh_before_scan(&self, host: &Host, db: u8, password: Option<&str>) -> Result<()> {
+        let Conn::Cluster {
+            mut conn,
+            topology: cached,
+        } = self.get(host, db, password).await?
+        else {
+            return Ok(());
+        };
+
+        let mut fresh = None;
+        for primary in &cached.primaries {
+            let routing = redis::cluster_routing::RoutingInfo::SingleNode(
+                redis::cluster_routing::SingleNodeRoutingInfo::ByAddress {
+                    host: primary.host.clone(),
+                    port: primary.port,
+                },
+            );
+            let mut slots_cmd = redis::cmd("CLUSTER");
+            slots_cmd.arg("SLOTS");
+            let reply = conn
+                .route_command(slots_cmd, routing)
+                .await
+                .and_then(|value| value.extract_error());
+            if let Ok(value) = reply
+                && let Ok(topology) = parse_cluster_slots(&value, &primary.host)
+            {
+                fresh = Some(topology);
+                break;
+            }
+        }
+
+        match fresh {
+            Some(fresh) if fresh.primaries == cached.primaries => {
+                if fresh != *cached {
+                    self.replace_topology(host, db, fresh);
+                }
+                Ok(())
+            }
+            _ => {
+                self.drop_host(host);
+                self.get(host, db, password).await.map(|_| ())
+            }
+        }
+    }
+
+    /// Troca a topologia da `Conn` de cluster guardada para `(host, db)`,
+    /// junto com o número de shards que o pool lembra do host. O cliente de
+    /// cluster em si continua o mesmo: ele mantém o próprio mapa.
+    fn replace_topology(&self, host: &Host, db: u8, topology: Topology) {
+        self.shards_seen
+            .lock()
+            .unwrap()
+            .insert(host.id.clone(), topology.shards());
+        let mut connections = self.connections.lock().unwrap();
+        if let Some(Conn::Cluster {
+            topology: cached, ..
+        }) = connections.get_mut(&(host.id.clone(), db))
+        {
+            *cached = Arc::new(topology);
         }
     }
 

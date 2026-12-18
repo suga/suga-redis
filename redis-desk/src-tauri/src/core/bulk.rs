@@ -142,7 +142,7 @@ async fn enumerate_com_teto(
         varios => Modo::Filtra(varios.to_vec()),
     };
 
-    pool.with_retry(host, db, pw, move |mut conn| {
+    pool.with_fresh_topology(host, db, pw, move |mut conn| {
         let modo = modo.clone();
         async move {
             let total_estimate: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await?;
@@ -1170,6 +1170,48 @@ mod tests {
             !enumeration.truncated,
             "parar por desistência não é parar no teto"
         );
+    }
+
+    /// A exclusão em massa nunca pode dizer que esvaziou um prefixo que ainda
+    /// tem chaves num primário que a topologia guardada não conhecia.
+    #[tokio::test]
+    async fn enumerate_rereads_the_topology_first() {
+        use crate::core::test_cluster::{
+            CLUSTER_PORTS, cluster_host, key_on_port, raw_node, shrink_topology, wipe_prefix,
+        };
+
+        let prefix = "t9bulkfresca:";
+        wipe_prefix(prefix).await;
+        for port in CLUSTER_PORTS {
+            let nome = format!("{prefix}{}", key_on_port(port, "fresca"));
+            let _: () = redis::cmd("SET")
+                .arg(&nome)
+                .arg("v")
+                .query_async(&mut raw_node(port).await)
+                .await
+                .unwrap();
+        }
+        let pool = Pool::new();
+        let mut host = cluster_host();
+        host.id = "cluster-bulk-fresca".to_string();
+        shrink_topology(&pool, &host).await;
+
+        let alvo = Alvo {
+            host: &host,
+            pw: None,
+            db: 0,
+        };
+        let enumeration = enumerate(
+            &pool,
+            alvo,
+            &prefixos(&[prefix]),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        wipe_prefix(prefix).await;
+        assert_eq!(enumeration.keys.len(), 3, "{:?}", enumeration.keys);
     }
 
     #[tokio::test]

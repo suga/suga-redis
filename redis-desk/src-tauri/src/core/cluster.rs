@@ -33,7 +33,7 @@ impl fmt::Display for NodeAddr {
 
 /// Retrato da topologia lido de `CLUSTER SLOTS`: os primários, na ordem do
 /// primeiro slot de cada um, e as faixas de slots apontando para eles.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Topology {
     pub primaries: Vec<NodeAddr>,
     /// `(início, fim, índice em primaries)`, faixas inclusivas, ordenadas.

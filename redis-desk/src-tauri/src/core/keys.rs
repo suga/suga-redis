@@ -633,7 +633,7 @@ pub async fn expand_branch(
     let progress = &progress;
 
     let (filhos, cortado) = pool
-        .with_retry(host, db, pw, move |mut conn| {
+        .with_fresh_topology(host, db, pw, move |mut conn| {
             let padrao = padrao.clone();
             async move {
                 let total_estimate: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await?;
@@ -754,7 +754,7 @@ pub async fn scan_trie(
 ) -> Result<(), ConnError> {
     let snapshot = &snapshot;
 
-    pool.with_retry(host, db, pw, move |mut conn| async move {
+    pool.with_fresh_topology(host, db, pw, move |mut conn| async move {
         let antes = std::time::Instant::now();
         let total_estimate: u64 = redis::cmd("DBSIZE").query_async(&mut conn).await?;
         // O `DBSIZE` não depende do tamanho de nada: o tempo dele é a rede.
@@ -929,7 +929,7 @@ pub async fn scan_matching_names(
     let agulha = needle.to_lowercase();
     let agulha = &agulha;
 
-    pool.with_retry(host, db, pw, move |mut conn| async move {
+    pool.with_fresh_topology(host, db, pw, move |mut conn| async move {
         let mut achados: Vec<String> = Vec::new();
 
         for alvo in conn.scan_targets() {
@@ -993,7 +993,7 @@ pub async fn scan_all(
     pw: Option<&str>,
     db: u8,
 ) -> Result<Vec<KeyMeta>, ConnError> {
-    pool.with_retry(host, db, pw, |mut conn| async move {
+    pool.with_fresh_topology(host, db, pw, |mut conn| async move {
         scan_once(&mut conn).await
     })
     .await
@@ -1821,8 +1821,51 @@ mod tests {
 
     use crate::core::cluster::NodeAddr;
     use crate::core::test_cluster::{
-        CLUSTER_PORTS, cluster_host, key_on_port, raw_node, wipe_prefix,
+        CLUSTER_PORTS, cluster_host, key_on_port, raw_node, shrink_topology, wipe_prefix,
     };
+
+    /// Spec §3: a lista de primários é lida no INÍCIO de cada varredura. Uma
+    /// topologia guardada que ficou velha (shard novo) não pode esconder as
+    /// chaves do primário que ela não conhece.
+    #[tokio::test]
+    async fn every_full_scan_rereads_the_topology_first() {
+        let prefix = "t9fresca:";
+        let nomes = semear_um_por_no(prefix).await;
+        let pool = Pool::new();
+        let mut host = cluster_host();
+        host.id = "cluster-keys-fresca".to_string();
+
+        shrink_topology(&pool, &host).await;
+        let achadas = scan_all(&pool, &host, None, 0).await.unwrap();
+        for nome in &nomes {
+            assert!(achadas.iter().any(|m| &m.key == nome), "scan_all: {nome}");
+        }
+        assert_eq!(pool.known_shards(&host.id), Some(3), "shards_seen junto");
+
+        shrink_topology(&pool, &host).await;
+        let trie = std::sync::Mutex::new(KeyTrie::new());
+        scan_trie(&pool, &host, None, 0, &trie, None, |_| {})
+            .await
+            .unwrap();
+        let nivel = trie.lock().unwrap().level(prefix).unwrap();
+        assert_eq!(nivel.children.len(), 3, "scan_trie: {nivel:?}");
+
+        shrink_topology(&pool, &host).await;
+        let achados = scan_matching_names(&pool, &host, None, 0, prefix, 50)
+            .await
+            .unwrap();
+        assert_eq!(achados.len(), 3, "scan_matching_names: {achados:?}");
+
+        shrink_topology(&pool, &host).await;
+        let trie = std::sync::Mutex::new(KeyTrie::new());
+        trie.lock().unwrap().inserir(&nomes[0]);
+        expand_branch(&pool, alvo_cluster(&host), &trie, prefix, 50, |_| {})
+            .await
+            .unwrap();
+        let nivel = trie.lock().unwrap().level(prefix).unwrap();
+        assert_eq!(nivel.children.len(), 3, "expand_branch: {nivel:?}");
+        wipe_prefix(prefix).await;
+    }
 
     /// Uma chave por nó, todas com o prefixo do teste.
     async fn semear_um_por_no(prefix: &str) -> Vec<String> {
@@ -1928,6 +1971,9 @@ mod tests {
         // Conexão de cluster de verdade, mas com um quarto primário que não
         // existe na topologia do cliente: a varredura tem de falhar, e nunca
         // devolver as chaves dos três nós que responderam como se fosse tudo.
+        //
+        // Direto em `scan_once`: pelo `scan_all`, a releitura da topologia no
+        // início da varredura (spec §3) já descartaria o primário fantasma.
         let Conn::Cluster { conn, topology } = pool.get(&host, 0, None).await.unwrap() else {
             panic!("o cluster de teste tem de ser detectado como cluster");
         };
@@ -1935,16 +1981,12 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 7999,
         };
-        pool.inject_for_test(
-            &host,
-            0,
-            Conn::Cluster {
-                conn,
-                topology: std::sync::Arc::new(topology.with_extra_primary(falso)),
-            },
-        );
+        let mut fantasma = Conn::Cluster {
+            conn,
+            topology: std::sync::Arc::new(topology.with_extra_primary(falso)),
+        };
 
-        let resultado = scan_all(&pool, &host, None, 0).await;
+        let resultado = scan_once(&mut fantasma).await;
         assert!(resultado.is_err(), "varredura parcial não é resultado");
         wipe_prefix(prefix).await;
     }
