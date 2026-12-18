@@ -68,14 +68,11 @@ fn slot_of(key: &str) -> u16 {
 }
 
 /// Faixa de slots que o `--cluster create` entrega ao nó da posição `index`
-/// (divisão em três partes iguais, o resto vai para os primeiros).
+/// com três primários: 0–5460, 5461–10922 e 10923–16383.
 fn slot_range(index: usize) -> std::ops::RangeInclusive<u16> {
-    let total = usize::from(SLOTS);
-    let nodes = CLUSTER_PORTS.len();
-    let (base, extra) = (total / nodes, total % nodes);
-    let start = index * base + index.min(extra);
-    let len = base + usize::from(index < extra);
-    start as u16..=(start + len - 1) as u16
+    const RANGES: [(u16, u16); 3] = [(0, 5460), (5461, 10922), (10923, 16383)];
+    let (start, end) = RANGES[index];
+    start..=end
 }
 
 /// Nome de chave cujo slot pertence ao nó da porta informada. O sufixo
@@ -108,9 +105,11 @@ pub async fn wipe_prefix(prefix: &str) {
                 .query_async(&mut conn)
                 .await
                 .expect("SCAN no nó de teste");
-            if !keys.is_empty() {
+            // Um DEL por chave: um DEL com várias chaves de slots diferentes
+            // dá CROSSSLOT mesmo falando direto com o nó dono.
+            for key in &keys {
                 let _: () = redis::cmd("DEL")
-                    .arg(&keys)
+                    .arg(key)
                     .query_async(&mut conn)
                     .await
                     .expect("DEL no nó de teste");
@@ -167,6 +166,65 @@ mod tests {
                 })
                 .expect("slot atribuído a algum nó");
             assert_eq!(owner, port);
+        }
+    }
+
+    #[tokio::test]
+    async fn slot_range_matches_cluster_slots_for_every_port() {
+        let mut conn = raw_node(CLUSTER_PORTS[0]).await;
+        let slots: Vec<redis::Value> = redis::cmd("CLUSTER")
+            .arg("SLOTS")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        for (index, port) in CLUSTER_PORTS.into_iter().enumerate() {
+            let real: Vec<(u16, u16)> = slots
+                .iter()
+                .filter_map(|entry| {
+                    let redis::Value::Array(parts) = entry else {
+                        return None;
+                    };
+                    let redis::Value::Array(master) = &parts[2] else {
+                        return None;
+                    };
+                    let p: u16 = redis::from_redis_value(master[1].clone()).ok()?;
+                    (p == port).then(|| {
+                        (
+                            redis::from_redis_value(parts[0].clone()).unwrap(),
+                            redis::from_redis_value(parts[1].clone()).unwrap(),
+                        )
+                    })
+                })
+                .collect();
+            let range = slot_range(index);
+            assert_eq!(real, vec![(*range.start(), *range.end())], "porta {port}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wipe_prefix_clears_keys_in_different_slots_of_one_node() {
+        let prefix = "wipetest:";
+        let a = format!("{prefix}{}", key_on_port(CLUSTER_PORTS[0], "wipe-a"));
+        let b = format!("{prefix}{}", key_on_port(CLUSTER_PORTS[0], "wipe-b"));
+        assert_ne!(slot_of(&a), slot_of(&b));
+        for (port, key) in [(CLUSTER_PORTS[0], &a), (CLUSTER_PORTS[0], &b)] {
+            let mut conn = raw_node(port).await;
+            let _: () = redis::cmd("SET")
+                .arg(key)
+                .arg("1")
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+        wipe_prefix(prefix).await;
+        for (port, key) in [(CLUSTER_PORTS[0], &a), (CLUSTER_PORTS[0], &b)] {
+            let mut conn = raw_node(port).await;
+            let exists: bool = redis::cmd("EXISTS")
+                .arg(key)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            assert!(!exists, "{key} sobreviveu ao wipe_prefix");
         }
     }
 }
