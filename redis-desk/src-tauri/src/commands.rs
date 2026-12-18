@@ -606,7 +606,9 @@ pub async fn scan_tree(
         Ok((host, pw)) => {
             registrar(state, "scan_tree", host_id, Some(&host), Some(db), async {
                 let chave = (host_id.to_string(), db);
-                let shards = state.pool.known_shards(host_id);
+                // Abre a conexão ANTES de olhar o disco: o número de shards vem
+                // dela, não de um palpite (a árvore guardada só vale para ele).
+                let shards = state.pool.topology(&host, pw.as_deref()).await?.1;
                 let vitrine = arvore_para_mostrar(state, &chave, shards);
                 let fresca = Arc::new(Mutex::new(KeyTrie::new()));
 
@@ -1014,9 +1016,12 @@ pub async fn scan_status(state: &AppState, host_id: &str, db: u8) -> Result<Opti
         host.as_ref(),
         Some(db),
         async {
-            Ok(state
-                .index
-                .last_scan(host_id, db, state.pool.known_shards(host_id))?)
+            // Sem conexão aberta o número de shards não é conhecido (e esta
+            // pergunta não conecta): mostra o que está guardado em disco.
+            Ok(match state.pool.known_shards(host_id) {
+                Some(shards) => state.index.last_scan(host_id, db, shards)?,
+                None => state.index.last_scan_stored(host_id, db)?,
+            })
         },
     )
     .await
@@ -2219,6 +2224,57 @@ mod tests {
             port,
             ..host_spec(env)
         }
+    }
+
+    fn cluster_spec() -> Host {
+        Host {
+            port: 7300,
+            db: 0,
+            name: "Cluster de teste".to_string(),
+            ..host_spec(Env::Dev)
+        }
+    }
+
+    #[tokio::test]
+    async fn first_scan_tree_of_a_cluster_host_saves_with_its_real_shards() {
+        let (_dir, state) = test_state();
+        let host_id = add_host(&state, cluster_spec(), None).unwrap();
+        // Estado novo: nenhuma conexão ainda, então nada de "shards" conhecido.
+        scan_tree(&state, &host_id, 0, |_| {}).await.unwrap();
+
+        assert!(state.index.load_tree(&host_id, 0, 3).unwrap().is_some());
+        assert!(state.index.load_tree(&host_id, 0, 1).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn scan_status_of_a_cluster_host_before_the_first_connect_shows_the_stored_scan() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host_id = {
+            let state = AppState::open(dir.path()).unwrap();
+            let host_id = add_host(&state, cluster_spec(), None).unwrap();
+            let host = state.host_by_id(&host_id).unwrap();
+            state
+                .index
+                .rescan(&state.pool, &host, None, 0, |_| {})
+                .await
+                .unwrap();
+            host_id
+        };
+        // App reaberto: o pool não conectou a ninguém ainda.
+        let state = AppState::open(dir.path()).unwrap();
+        let status = scan_status(&state, &host_id, 0).await.unwrap();
+        assert!(status.is_some(), "o retrato guardado tinha que aparecer");
+    }
+
+    #[tokio::test]
+    async fn drop_host_forgets_the_known_shards() {
+        let (_dir, state) = test_state();
+        let host_id = add_host(&state, cluster_spec(), None).unwrap();
+        let host = state.host_by_id(&host_id).unwrap();
+        state.pool.get(&host, 0, None).await.unwrap();
+        assert_eq!(state.pool.known_shards(&host_id), Some(3));
+        state.pool.drop_host(&host);
+        assert_eq!(state.pool.known_shards(&host_id), None);
     }
 
     fn test_state() -> (tempfile::TempDir, AppState) {

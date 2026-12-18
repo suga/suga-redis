@@ -413,6 +413,29 @@ impl Index {
         Ok(report)
     }
 
+    /// Como `last_scan`, mas qualquer que seja o número de shards guardado:
+    /// para mostrar o que há em disco quando ainda não se sabe o do host
+    /// (nenhuma conexão aberta). Quem usa o índice de verdade usa `last_scan`.
+    pub fn last_scan_stored(&self, host_id: &str, db: u8) -> Result<Option<ScanReport>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT keys, finished_at, duration_ms FROM scan_report \
+             WHERE host_id = ?1 AND db = ?2",
+        )?;
+        let report = stmt
+            .query_row(params![host_id, db as i64], |row| {
+                Ok(ScanReport {
+                    host_id: host_id.to_string(),
+                    db,
+                    keys: row.get::<_, i64>(0)? as u64,
+                    finished_at: row.get(1)?,
+                    duration_ms: row.get::<_, i64>(2)? as u64,
+                })
+            })
+            .optional()?;
+        Ok(report)
+    }
+
     /// Remove uma única chave do índice, sem esperar a próxima varredura
     /// completa — para quando uma escrita (Task 9+) sabe que apagou a chave
     /// e quer que a busca pare de encontrá-la imediatamente.

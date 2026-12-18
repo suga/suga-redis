@@ -82,10 +82,8 @@ pub struct Pool {
     /// descartável — só `with_log` troca por um compartilhado (ver seu
     /// comentário).
     logs: Arc<LogRing>,
-    /// Quantos shards cada host tinha na última conexão aberta (por id).
-    /// Sobrevive a `drop_host`: serve para perguntas que não querem abrir
-    /// conexão (o relatório da última varredura, a árvore guardada em disco).
-    /// Host nunca visto é "1", o modo simples.
+    /// Quantos shards cada host tinha na última conexão aberta (por id);
+    /// `drop_host` o esquece, porque a topologia pode ter mudado.
     shards_seen: Mutex<HashMap<String, u32>>,
 }
 
@@ -196,6 +194,7 @@ impl Pool {
             let mut connections = self.connections.lock().unwrap();
             let had_connections = connections.keys().any(|(host_id, _db)| host_id == &host.id);
             connections.retain(|(host_id, _db), _conn| host_id != &host.id);
+            self.shards_seen.lock().unwrap().remove(&host.id);
             had_connections
         };
 
@@ -221,15 +220,10 @@ impl Pool {
             .insert((host.id.clone(), db), conn);
     }
 
-    /// Shards do host na última conexão aberta, sem abrir nenhuma; 1 se o
-    /// host nunca foi conectado neste processo.
-    pub fn known_shards(&self, host_id: &str) -> u32 {
-        self.shards_seen
-            .lock()
-            .unwrap()
-            .get(host_id)
-            .copied()
-            .unwrap_or(1)
+    /// Shards do host na última conexão aberta, sem abrir nenhuma; `None`
+    /// se não há conexão conhecida (nunca conectou, ou `drop_host` esqueceu).
+    pub fn known_shards(&self, host_id: &str) -> Option<u32> {
+        self.shards_seen.lock().unwrap().get(host_id).copied()
     }
 
     /// Se o host é cluster e quantos shards tem (1 no modo simples), a
