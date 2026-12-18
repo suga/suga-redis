@@ -57,17 +57,17 @@ function pilula(nome: RegExp) {
 
 test("pílula Homologação mostra só homolog", async () => {
 	montar();
-	await userEvent.click(pilula(/^Homologação/));
+	await userEvent.click(pilula(/^Homolog/));
 	expect(nomesVisiveis()).toEqual(["Loja"]);
-	expect(pilula(/^Homologação/)).toHaveAttribute("aria-pressed", "true");
+	expect(pilula(/^Homolog/)).toHaveAttribute("aria-pressed", "true");
 });
 
 test("Cmd/Ctrl+clique soma ambientes", async () => {
 	montar();
 	const usuario = userEvent.setup();
-	await usuario.click(pilula(/^Homologação/));
+	await usuario.click(pilula(/^Homolog/));
 	await usuario.keyboard("{Meta>}");
-	await usuario.click(pilula(/^Desenvolvimento/));
+	await usuario.click(pilula(/^Dev/));
 	await usuario.keyboard("{/Meta}");
 	expect(nomesVisiveis()).toEqual(["Loja", "Local"]);
 });

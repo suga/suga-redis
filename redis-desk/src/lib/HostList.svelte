@@ -332,6 +332,7 @@
 						class="pilula"
 						aria-pressed={ambientes.has(env)}
 						style="--cor: {envChrome(env).band}"
+						data-env={env}
 						onclick={(ev) => clicarPilula(env, ev)}
 					>
 						{t(`hostsFiltro.${env}`)} <span class="conta">{contagem[env]}</span>
@@ -496,28 +497,44 @@
 		box-sizing: border-box;
 	}
 
+	/* Uma linha só, sempre: as quatro dividem a largura da coluna. Por isso
+	   os rótulos são curtos ("Homolog", "Dev") — o nome inteiro do ambiente
+	   já está no selo de cada host. */
 	.pilulas {
 		display: flex;
-		flex-wrap: wrap;
+		flex-wrap: nowrap;
 		gap: 0.3rem;
 	}
 
 	/* Caixa normal de propósito: caixa alta na interface é só o selo do
-	   ambiente. A cor do ambiente entra como borda quando a pílula está
-	   ligada — "Todos" não tem `--cor` e fica no neutro. */
+	   ambiente. Cada pílula carrega a cor do seu ambiente o tempo todo —
+	   contorno quando desligada, fundo cheio quando ligada. "Todos" não tem
+	   `--cor` e fica no neutro. */
 	.pilula {
-		font-size: 0.75rem;
-		padding: 0.15rem 0.5rem;
+		flex: 1 1 0;
+		min-width: 0;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		font-size: 0.72rem;
+		padding: 0.15rem 0.35rem;
 		border-radius: 999px;
-		border: 1px solid var(--rule);
-		background: transparent;
-		color: var(--muted);
+		border: 1px solid var(--cor, var(--rule));
+		background: color-mix(in srgb, var(--cor, transparent) 14%, transparent);
+		color: var(--text);
 	}
 
 	.pilula[aria-pressed="true"] {
+		background: var(--cor, var(--text));
 		border-color: var(--cor, var(--text));
-		color: var(--text);
-		box-shadow: inset 0 0 0 1px var(--cor, var(--text));
+		color: #f6f8fa;
+	}
+
+	/* Mesma regra do selo: o âmbar é claro demais para texto branco, e a
+	   "Todos" ligada tem fundo claro (`--text`). */
+	.pilula[aria-pressed="true"][data-env="homolog"],
+	.pilula[aria-pressed="true"]:not([data-env]) {
+		color: #1c2024;
 	}
 
 	.conta {
