@@ -46,6 +46,9 @@ keyring = { version = "3", features = ["linux-native-sync-persistent"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Só para testes: o cluster TLS de teste usa certificado autoassinado
+# (`#insecure` na URL, ver `build_url`). Fora do binário de release.
+redis = { version = "1", features = ["tls-rustls-insecure"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

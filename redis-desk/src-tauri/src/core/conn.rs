@@ -813,6 +813,14 @@ fn build_url(host: &Host, db: u8, password: Option<&str>) -> String {
     url.push('/');
     url.push_str(&db.to_string());
 
+    // Só em teste: o certificado do cluster TLS de teste é autoassinado e o
+    // app confia apenas nas raízes webpki. Num build de release isto não
+    // existe (nem a feature `tls-rustls-insecure` entra no binário).
+    #[cfg(test)]
+    if host.tls {
+        url.push_str("#insecure");
+    }
+
     url
 }
 

@@ -92,6 +92,10 @@ jobs:
       - name: cluster de teste
         run: redis-desk/scripts/test-redis.sh cluster-up
 
+      # O mesmo cluster com TLS (7400–7402), para `tls_cluster_connects`.
+      - name: cluster de teste com TLS
+        run: redis-desk/scripts/test-redis.sh cluster-tls-up
+
       - name: formato
         working-directory: redis-desk/src-tauri
         run: cargo fmt --check

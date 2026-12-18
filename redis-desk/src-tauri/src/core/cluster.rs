@@ -614,6 +614,55 @@ mod tests {
         assert!(err.contains('?') || err.contains("desconhecido"), "{err}");
     }
 
+    /// Cluster com TLS (`scripts/test-redis.sh cluster-tls-up`, 7400–7402).
+    /// Sem ele no ar o teste não roda: é opcional na máquina de quem
+    /// desenvolve, e a CI sobe o cluster antes.
+    #[tokio::test]
+    async fn tls_cluster_connects() {
+        if tokio::net::TcpStream::connect("127.0.0.1:7400")
+            .await
+            .is_err()
+        {
+            eprintln!("tls_cluster_connects ignorado: cluster TLS fora do ar (cluster-tls-up)");
+            return;
+        }
+        let ports = [7400u16, 7401, 7402];
+        let mut host = cluster_host();
+        host.id = "cluster-rs-tls".to_string();
+        host.port = ports[0];
+        host.tls = true;
+
+        let pool = Pool::new();
+        let mut conn = pool.get(&host, 0, None).await.unwrap();
+        assert!(conn.is_cluster());
+        assert_eq!(conn.shards(), 3);
+
+        // Uma chave por nó: prova que o cliente abre TLS para todos os primários.
+        for (index, port) in ports.iter().enumerate() {
+            let key = format!("t8tls:{}", {
+                let alvo = CLUSTER_PORTS[index];
+                key_on_port(alvo, "tls")
+            });
+            let _: () = redis::cmd("SET")
+                .arg(&key)
+                .arg("v")
+                .query_async(&mut conn)
+                .await
+                .unwrap_or_else(|e| panic!("SET no nó {port}: {e}"));
+            let lido: String = redis::cmd("GET")
+                .arg(&key)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(lido, "v");
+            let _: i64 = redis::cmd("DEL")
+                .arg(&key)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+    }
+
     #[test]
     fn parse_cluster_slots_rejects_garbage() {
         assert!(parse_cluster_slots(&Value::Nil, "h").is_err());

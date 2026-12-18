@@ -37,12 +37,16 @@ Cadastre os hosts pela janela, uma vez. O Claude enxerga o mesmo cadastro.
 | Ferramenta | Para quê |
 | :- | :- |
 | `list_hosts` | Os hosts cadastrados, com o ambiente de cada um. Sempre o primeiro passo. |
-| `list_databases` | Os bancos de um host que têm alguma chave. |
+| `list_databases` | Os bancos de um host que têm alguma chave, mais `cluster` (o host é um cluster) e `shards` (quantos primários; 1 fora do modo cluster). |
 | `search_keys` | Acha um pedaço de texto em qualquer lugar: nome da chave, campo de hash, item de lista, membro de sorted set, JSON guardado como string. |
 | `read_key` | O conteúdo de uma chave, com tipo, tamanho e prazo. |
 | `count_keys` | Quantas chaves e quantos bytes sob um prefixo. |
 | `key_ttls` | Menor, maior e mediana dos prazos sob um prefixo, e quantas nunca expiram. |
 | `summarize_prefixes` | A forma de um banco desconhecido, agrupada por prefixo. |
+
+Um host em cluster (`list_databases` devolve `cluster: true`) tem só o banco 0, e
+contagens, buscas e resumos já cobrem todos os shards. Um erro de nó
+inalcançável é de rede desta máquina, não do banco.
 
 A senha de um host **nunca** sai nessas respostas: ela fica no chaveiro do
 sistema e não tem representação na saída.

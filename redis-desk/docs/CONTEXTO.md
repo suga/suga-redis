@@ -93,6 +93,15 @@ macOS, o IP interno de um contêiner não é alcançável do host. Cada nó tem 
 usuário ACL `semcluster` (senha `semcluster`, sem o comando `CLUSTER`). Os
 auxiliares de teste estão em `src-tauri/src/core/test_cluster.rs`.
 
+Um terceiro, `suga-redis-cluster-tls-test`, é o mesmo cluster com TLS:
+`./scripts/test-redis.sh cluster-tls-up` (e `cluster-tls-down`), portas
+**7400–7402**. O certificado autoassinado (SAN `IP:127.0.0.1`) é gerado com
+`openssl` pelo próprio script. O app só confia nas raízes webpki, então
+`build_url` acrescenta `#insecure` à URL **somente sob `cfg(test)`** (e a
+feature `tls-rustls-insecure` do `redis` é só dependência de desenvolvimento):
+um build de release nunca aceita certificado inválido. O teste
+`tls_cluster_connects` simplesmente retorna se a 7400 não estiver no ar.
+
 ```bash
 npm test                          # interface
 cd src-tauri && cargo test        # núcleo (precisa do contêiner)
@@ -119,6 +128,7 @@ colidir ao escrever novos:
 | 12 | `approval` |
 | 13 | `core::bulk`, os testes de exclusão em massa de `commands.rs`, e os de conectar/desconectar de `core::conn` e `commands.rs` |
 | 14 | os testes de exclusão em massa de `core::history` |
+| — | **Cluster**: só existe o db 0, então os testes de cluster não escolhem banco; cada caso usa um prefixo de chave só dele (`wipe_prefix` antes e depois) e nunca confere `DBSIZE` |
 | 15 | **de ninguém** — reservado por convenção para medições descartáveis |
 
 **O 13 é o banco mais povoado, e isso impõe uma disciplina:** quem escrever
@@ -186,7 +196,9 @@ src-tauri/src/
   core/          núcleo, independente do Tauri
     mod.rs       só declara os módulos; `sqlite` é privado ao núcleo
     config.rs    hosts; senha no chaveiro do SO, nunca em arquivo
-    conn.rs      pool por (host, banco); classificação de erro
+    conn.rs      pool por (host, banco); classificação de erro; detecta cluster
+    cluster.rs   modo cluster: topologia (`CLUSTER SLOTS`), slot de chave,
+                 varredura por primário, escrita direto ao nó dono
     keys.rs      varredura, trie de prefixos, paginação de galho
     bulk.rs      enumeração por prefixo; exclusão por UNLINK em lotes
     value.rs     ler/escrever por tipo, paginação de string
@@ -318,6 +330,25 @@ custava a varredura completa.
 
 Por isso existe a trie: **uma** varredura, em memória, e todo galho abre
 depois em microssegundos.
+
+### Cluster: três coisas que não se deduzem do código
+
+- **`SCAN` é por nó.** Num cluster o cursor de um nó não vale em outro; a
+  varredura percorre os primários **em sequência**, um `SCAN` completo em cada.
+  Primário que falha é erro, nunca resultado parcial dado como completo.
+- **O IP que o nó anuncia é o que o cliente usa**, não o que a pessoa digitou.
+  Um cluster que anuncia IP interno (contêiner, VPC) fica inalcançável daqui,
+  e o erro (`ClusterNodeUnreachable`) nomeia o nó: é rede desta máquina, não
+  defeito do banco. O app nunca recua para o modo simples por causa disso.
+- **Um contêiner só no teste**, com três `redis-server` dentro: no macOS o IP
+  interno de um contêiner não é alcançável do host, e os nós precisam se
+  achar em `127.0.0.1`.
+
+**Na dúvida, simples** (vale junto do bloco do serverless abaixo): a detecção
+só entra no modo cluster com `cluster_enabled:1` em `INFO cluster`. Seção
+vazia, `cluster_enabled:0` ou comando recusado ficam no caminho de sempre;
+mas um host que *diz* ser cluster e cuja topologia não monta é erro
+(`ClusterTopology`), nunca o modo simples.
 
 ### `rustls` 0.23 entra em pânico sem provedor de criptografia
 
