@@ -9,7 +9,23 @@
 	 */
 	import { envChrome } from "$lib/env";
 	import { IDIOMAS, definirIdioma, idioma, t, type Idioma } from "$lib/i18n.svelte";
-	import { connect, disconnect, errorMessage, removeHost, testHost, type Host } from "$lib/api";
+	import {
+		connect,
+		disconnect,
+		errorMessage,
+		removeHost,
+		testHost,
+		type Env,
+		type Host,
+	} from "$lib/api";
+	import {
+		AMBIENTES,
+		alternarAmbiente,
+		contarPorAmbiente,
+		filtrarHosts,
+		gravarFiltro,
+		lerFiltro,
+	} from "$lib/filtro-hosts";
 
 	/**
 	 * O que se sabe sobre a conexão com um host, até a próxima ação.
@@ -82,6 +98,26 @@
 		onChanged,
 		onDisconnected,
 	}: Props = $props();
+
+	/** Ambientes escolhidos nas pílulas; vazio = todos. Lembrado entre aberturas. */
+	let ambientes = $state<Set<Env>>(lerFiltro());
+	/** Texto da busca. De propósito NÃO é lembrado: é procura do momento. */
+	let busca = $state("");
+	let visiveis = $derived(filtrarHosts(hosts, ambientes, busca));
+	let contagem = $derived(contarPorAmbiente(hosts));
+
+	$effect(() => {
+		gravarFiltro(ambientes);
+	});
+
+	function clicarPilula(env: Env, ev: MouseEvent) {
+		ambientes = alternarAmbiente(ambientes, env, ev.metaKey || ev.ctrlKey);
+	}
+
+	function limparFiltro() {
+		ambientes = new Set();
+		busca = "";
+	}
 
 	/** Resultado do último teste por host: a latência, ou a falha. */
 	let testes = $state<Record<string, { ms: number } | { erro: string }>>({});
@@ -194,11 +230,50 @@
 		<button onclick={onNew}>{t("acao.novoHost")}</button>
 	</div>
 
+	{#if hosts.length > 0}
+		<div class="filtro">
+			<input
+				type="search"
+				class="busca"
+				placeholder={t("hostsFiltro.busca")}
+				aria-label={t("hostsFiltro.busca")}
+				bind:value={busca}
+				onkeydown={(ev) => {
+					if (ev.key === "Escape") busca = "";
+				}}
+			/>
+			<div class="pilulas" role="group" aria-label={t("hostsFiltro.busca")}>
+				<button
+					class="pilula"
+					aria-pressed={ambientes.size === 0}
+					onclick={() => (ambientes = new Set())}
+				>
+					{t("hostsFiltro.todos")} <span class="conta">{hosts.length}</span>
+				</button>
+				{#each AMBIENTES as env (env)}
+					<button
+						class="pilula"
+						aria-pressed={ambientes.has(env)}
+						style="--cor: {envChrome(env).band}"
+						onclick={(ev) => clicarPilula(env, ev)}
+					>
+						{t(`hostsFiltro.${env}`)} <span class="conta">{contagem[env]}</span>
+					</button>
+				{/each}
+			</div>
+		</div>
+	{/if}
+
 	{#if hosts.length === 0}
 		<p class="vazio">{t("hosts.vazio")}</p>
+	{:else if visiveis.length === 0}
+		<div class="vazio">
+			<p>{t("hostsFiltro.vazio")}</p>
+			<button onclick={limparFiltro}>{t("hostsFiltro.limpar")}</button>
+		</div>
 	{:else}
 		<ul>
-			{#each hosts as host (host.id)}
+			{#each visiveis as host (host.id)}
 				{@const resultado = testes[host.id]}
 				{@const erroRemocao = errosRemocao[host.id]}
 				{@const chrome = envChrome(host.env)}
@@ -218,7 +293,7 @@
 						     "nunca conectado" — a conclusão errada que originou este
 						     trabalho. É barato: com o socket já no pool, `connect` é
 						     um PING. -->
-						<button class="abrir" onclick={() => conectar(host)}>
+						<button class="abrir" data-testid="host-nome" onclick={() => conectar(host)}>
 							{host.name}
 						</button>
 						<span class="flag" data-testid="flag-ambiente">{chrome.label}</span>
@@ -310,6 +385,48 @@
 </nav>
 
 <style>
+	.filtro {
+		display: flex;
+		flex-direction: column;
+		gap: 0.45rem;
+		padding: 0.6rem 0.8rem;
+		border-bottom: 1px solid var(--rule);
+	}
+
+	.busca {
+		width: 100%;
+		box-sizing: border-box;
+	}
+
+	.pilulas {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem;
+	}
+
+	/* Caixa normal de propósito: caixa alta na interface é só o selo do
+	   ambiente. A cor do ambiente entra como borda quando a pílula está
+	   ligada — "Todos" não tem `--cor` e fica no neutro. */
+	.pilula {
+		font-size: 0.75rem;
+		padding: 0.15rem 0.5rem;
+		border-radius: 999px;
+		border: 1px solid var(--rule);
+		background: transparent;
+		color: var(--muted);
+	}
+
+	.pilula[aria-pressed="true"] {
+		border-color: var(--cor, var(--text));
+		color: var(--text);
+		box-shadow: inset 0 0 0 1px var(--cor, var(--text));
+	}
+
+	.conta {
+		opacity: 0.7;
+		font-variant-numeric: tabular-nums;
+	}
+
 	.rodape {
 		/* Empurrado para o fim da coluna: é controle de preferência, não de
 		   operação — fica à mão sem competir com a lista de hosts. */
