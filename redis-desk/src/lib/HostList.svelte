@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from "svelte";
 	import ErroTecnico from "$lib/ErroTecnico.svelte";
 	/**
 	 * A coluna de hosts.
@@ -9,7 +10,26 @@
 	 */
 	import { envChrome } from "$lib/env";
 	import { IDIOMAS, definirIdioma, idioma, t, type Idioma } from "$lib/i18n.svelte";
-	import { connect, disconnect, errorMessage, removeHost, testHost, type Host } from "$lib/api";
+	import {
+		connect,
+		disconnect,
+		errorMessage,
+		removeHost,
+		reorderHosts,
+		testHost,
+		type Env,
+		type Host,
+	} from "$lib/api";
+	import {
+		AMBIENTES,
+		alternarAmbiente,
+		contarPorAmbiente,
+		filtrarHosts,
+		gravarFiltro,
+		lerFiltro,
+		moverHost,
+		vizinhoVisivel,
+	} from "$lib/filtro-hosts";
 
 	/**
 	 * O que se sabe sobre a conexão com um host, até a próxima ação.
@@ -82,6 +102,117 @@
 		onChanged,
 		onDisconnected,
 	}: Props = $props();
+
+	/** Ambientes escolhidos nas pílulas; vazio = todos. Lembrado entre aberturas. */
+	let ambientes = $state<Set<Env>>(lerFiltro());
+	/** Texto da busca. De propósito NÃO é lembrado: é procura do momento. */
+	let busca = $state("");
+	let visiveis = $derived(filtrarHosts(hosts, ambientes, busca));
+	let contagem = $derived(contarPorAmbiente(hosts));
+
+	$effect(() => {
+		gravarFiltro(ambientes);
+	});
+
+	function clicarPilula(env: Env, ev: MouseEvent) {
+		ambientes = alternarAmbiente(ambientes, env, ev.metaKey || ev.ctrlKey);
+	}
+
+	/*
+	 * O host aberto nunca fica escondido pelo filtro. A pílula é lembrada
+	 * entre aberturas: com "Dev" ligada, um host de produção recém-cadastrado
+	 * abriria na área de trabalho sem aparecer na coluna, sem aviso nenhum.
+	 * Só reage à TROCA de seleção — filtrar depois, com um host aberto,
+	 * continua valendo.
+	 */
+	let ultimaSelecao: string | null = null;
+	$effect(() => {
+		const id = selectedId;
+		if (id === ultimaSelecao) return;
+		ultimaSelecao = id;
+		if (id && hosts.some((h) => h.id === id) && !untrack(() => visiveis).some((h) => h.id === id)) {
+			limparFiltro();
+		}
+	});
+
+	function limparFiltro() {
+		ambientes = new Set();
+		busca = "";
+	}
+
+	/**
+	 * Reordenar. Com busca preenchida fica desligado: a lista é de
+	 * momento, e soltar um host "entre" dois resultados de busca não diz
+	 * onde ele deveria ficar na lista inteira. Com pílula, pode — o host
+	 * vai para antes/depois do alvo na lista completa (`moverHost`).
+	 */
+	let podeReordenar = $derived(busca.trim() === "");
+	let erroOrdem = $state("");
+	/** O arraste em curso: quem está sendo levado e onde cairia agora. */
+	let arraste = $state<{ id: string; alvo: string | null; posicao: "antes" | "depois" } | null>(
+		null,
+	);
+
+	async function salvarOrdem(ids: string[]) {
+		erroOrdem = "";
+		try {
+			await reorderHosts(ids);
+			onChanged();
+		} catch {
+			erroOrdem = t("ordem.erro");
+		}
+	}
+
+	function moverPara(id: string, alvo: string, posicao: "antes" | "depois") {
+		const atual = hosts.map((h) => h.id);
+		const novos = moverHost(atual, id, alvo, posicao);
+		if (novos.join() !== atual.join()) void salvarOrdem(novos);
+	}
+
+	function teclaNaAlca(ev: KeyboardEvent, id: string) {
+		if (!podeReordenar || !ev.altKey) return;
+		if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
+		ev.preventDefault();
+		const direcao = ev.key === "ArrowUp" ? -1 : 1;
+		const vizinho = vizinhoVisivel(visiveis, id, direcao);
+		if (vizinho) moverPara(id, vizinho, direcao === -1 ? "antes" : "depois");
+	}
+
+	/*
+	 * Arrastar com eventos de ponteiro, e não com o drag-and-drop do HTML:
+	 * o Tauri trata arquivos soltos sobre a janela e, em algumas
+	 * plataformas, isso engole os eventos de DnD do HTML.
+	 */
+	function iniciarArraste(ev: PointerEvent, id: string) {
+		if (!podeReordenar || ev.button !== 0) return;
+		(ev.currentTarget as HTMLElement).setPointerCapture?.(ev.pointerId);
+		arraste = { id, alvo: null, posicao: "antes" };
+	}
+
+	function moverArraste(ev: PointerEvent) {
+		if (!arraste) return;
+		const linha = document
+			.elementFromPoint(ev.clientX, ev.clientY)
+			?.closest<HTMLElement>("li[data-id]");
+		const alvo = linha?.dataset.id ?? null;
+		if (!linha || !alvo || alvo === arraste.id) {
+			arraste = { ...arraste, alvo: null };
+			return;
+		}
+		const caixa = linha.getBoundingClientRect();
+		const posicao = ev.clientY < caixa.top + caixa.height / 2 ? "antes" : "depois";
+		arraste = { ...arraste, alvo, posicao };
+	}
+
+	function soltarArraste() {
+		const fim = arraste;
+		arraste = null;
+		if (fim?.alvo) moverPara(fim.id, fim.alvo, fim.posicao);
+	}
+
+	function cancelarArraste() {
+		arraste = null;
+	}
 
 	/** Resultado do último teste por host: a latência, ou a falha. */
 	let testes = $state<Record<string, { ms: number } | { erro: string }>>({});
@@ -194,11 +325,54 @@
 		<button onclick={onNew}>{t("acao.novoHost")}</button>
 	</div>
 
+	{#if hosts.length > 0}
+		<div class="filtro">
+			<input
+				type="search"
+				class="busca"
+				placeholder={t("hostsFiltro.busca")}
+				aria-label={t("hostsFiltro.busca")}
+				bind:value={busca}
+				onkeydown={(ev) => {
+					if (ev.key === "Escape") busca = "";
+				}}
+			/>
+			<div class="pilulas" role="group" aria-label={t("hostsFiltro.busca")}>
+				<button
+					class="pilula"
+					aria-pressed={ambientes.size === 0}
+					onclick={() => (ambientes = new Set())}
+				>
+					{t("hostsFiltro.todos")} <span class="conta">{hosts.length}</span>
+				</button>
+				{#each AMBIENTES as env (env)}
+					<button
+						class="pilula"
+						aria-pressed={ambientes.has(env)}
+						style="--cor: {envChrome(env).band}"
+						data-env={env}
+						onclick={(ev) => clicarPilula(env, ev)}
+					>
+						{t(`hostsFiltro.${env}`)} <span class="conta">{contagem[env]}</span>
+					</button>
+				{/each}
+			</div>
+		</div>
+	{/if}
+
 	{#if hosts.length === 0}
 		<p class="vazio">{t("hosts.vazio")}</p>
+	{:else if visiveis.length === 0}
+		<div class="vazio">
+			<p>{t("hostsFiltro.vazio")}</p>
+			<button onclick={limparFiltro}>{t("hostsFiltro.limpar")}</button>
+		</div>
 	{:else}
+		{#if erroOrdem}
+			<p class="erro-ordem" role="alert">{erroOrdem}</p>
+		{/if}
 		<ul>
-			{#each hosts as host (host.id)}
+			{#each visiveis as host (host.id)}
 				{@const resultado = testes[host.id]}
 				{@const erroRemocao = errosRemocao[host.id]}
 				{@const chrome = envChrome(host.env)}
@@ -206,10 +380,26 @@
 				<li
 					class="linha"
 					class:selecionada={host.id === selectedId}
+					class:arrastando={arraste?.id === host.id}
+					class:cai-antes={arraste?.alvo === host.id && arraste.posicao === "antes"}
+					class:cai-depois={arraste?.alvo === host.id && arraste.posicao === "depois"}
 					style="--marca: {chrome.band}"
 					data-env={host.env}
+					data-id={host.id}
 				>
 					<div class="cabeca">
+						<button
+							class="alca"
+							aria-label={t("ordem.alca")}
+							title={t("ordem.alca")}
+							aria-disabled={!podeReordenar}
+							onkeydown={(ev) => teclaNaAlca(ev, host.id)}
+							onpointerdown={(ev) => iniciarArraste(ev, host.id)}
+							onpointermove={moverArraste}
+							onpointerup={soltarArraste}
+							onpointercancel={cancelarArraste}
+							onlostpointercapture={cancelarArraste}
+						>⋮⋮</button>
 						<!-- Clicar no nome conecta, igual ao botão: montar a área de
 						     trabalho sem conectar deixava a árvore aparecer (o
 						     `scan_tree` abre o socket por conta própria, lá no Rust)
@@ -218,7 +408,7 @@
 						     "nunca conectado" — a conclusão errada que originou este
 						     trabalho. É barato: com o socket já no pool, `connect` é
 						     um PING. -->
-						<button class="abrir" onclick={() => conectar(host)}>
+						<button class="abrir" data-testid="host-nome" onclick={() => conectar(host)}>
 							{host.name}
 						</button>
 						<span class="flag" data-testid="flag-ambiente">{chrome.label}</span>
@@ -310,6 +500,64 @@
 </nav>
 
 <style>
+	.filtro {
+		display: flex;
+		flex-direction: column;
+		gap: 0.45rem;
+		padding: 0.6rem 0.8rem;
+		border-bottom: 1px solid var(--rule);
+	}
+
+	.busca {
+		width: 100%;
+		box-sizing: border-box;
+	}
+
+	/* Uma linha só, sempre: as quatro dividem a largura da coluna. Por isso
+	   os rótulos são curtos ("Homolog", "Dev") — o nome inteiro do ambiente
+	   já está no selo de cada host. */
+	.pilulas {
+		display: flex;
+		flex-wrap: nowrap;
+		gap: 0.3rem;
+	}
+
+	/* Caixa normal de propósito: caixa alta na interface é só o selo do
+	   ambiente. Cada pílula carrega a cor do seu ambiente o tempo todo —
+	   contorno quando desligada, fundo cheio quando ligada. "Todos" não tem
+	   `--cor` e fica no neutro. */
+	.pilula {
+		flex: 1 1 0;
+		min-width: 0;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		font-size: 0.72rem;
+		padding: 0.15rem 0.35rem;
+		border-radius: 999px;
+		border: 1px solid var(--cor, var(--rule));
+		background: color-mix(in srgb, var(--cor, transparent) 14%, transparent);
+		color: var(--text);
+	}
+
+	.pilula[aria-pressed="true"] {
+		background: var(--cor, var(--text));
+		border-color: var(--cor, var(--text));
+		color: #f6f8fa;
+	}
+
+	/* Mesma regra do selo: o âmbar é claro demais para texto branco, e a
+	   "Todos" ligada tem fundo claro (`--text`). */
+	.pilula[aria-pressed="true"][data-env="homolog"],
+	.pilula[aria-pressed="true"]:not([data-env]) {
+		color: #1c2024;
+	}
+
+	.conta {
+		opacity: 0.7;
+		font-variant-numeric: tabular-nums;
+	}
+
 	.rodape {
 		/* Empurrado para o fim da coluna: é controle de preferência, não de
 		   operação — fica à mão sem competir com a lista de hosts. */
@@ -399,7 +647,49 @@
 		min-width: 0;
 	}
 
+	/* Alça de reordenar: discreta até o hover, para não disputar com o nome. */
+	.alca {
+		flex: none;
+		padding: 0 0.15rem;
+		border: none;
+		background: transparent;
+		color: var(--muted);
+		cursor: grab;
+		touch-action: none;
+		opacity: 0.45;
+		letter-spacing: -0.15em;
+	}
+
+	.linha:hover .alca,
+	.alca:focus-visible {
+		opacity: 1;
+	}
+
+	.alca[aria-disabled="true"] {
+		cursor: default;
+		opacity: 0.15;
+	}
+
+	.arrastando {
+		opacity: 0.5;
+	}
+
+	.cai-antes {
+		box-shadow: inset 0 2px 0 var(--action);
+	}
+
+	.cai-depois {
+		box-shadow: inset 0 -2px 0 var(--action);
+	}
+
+	.erro-ordem {
+		margin: 0.5rem 0.8rem 0;
+		font-size: 0.8rem;
+		color: var(--danger, var(--text));
+	}
+
 	.abrir {
+		margin-right: auto;
 		min-width: 0;
 		padding: 0;
 		border: none;

@@ -30,6 +30,9 @@ pub enum ConfigError {
 
     #[error("host não encontrado: {0}")]
     HostNotFound(String),
+
+    #[error("a nova ordem não corresponde aos hosts cadastrados")]
+    InvalidOrder,
 }
 
 /// Resultado padrão das operações deste módulo.
@@ -148,6 +151,30 @@ impl HostStore {
 
         self.delete_password(id)?;
         self.hosts.remove(index);
+        self.persist()
+    }
+
+    /// Regrava a ordem dos hosts — a ordem do `Vec` é a ordem da tela e a
+    /// do MCP. Aceita só uma permutação exata dos ids cadastrados: uma
+    /// lista que perdeu ou ganhou um host (cadastro mudou entre a tela ler
+    /// e pedir a troca) é recusada sem tocar em nada, em memória ou no
+    /// arquivo.
+    pub fn reorder(&mut self, ids: &[String]) -> Result<()> {
+        if ids.len() != self.hosts.len() {
+            return Err(ConfigError::InvalidOrder);
+        }
+
+        let mut remaining: HashMap<&str, &Host> =
+            self.hosts.iter().map(|h| (h.id.as_str(), h)).collect();
+        let mut reordered = Vec::with_capacity(ids.len());
+        for id in ids {
+            let host = remaining
+                .remove(id.as_str())
+                .ok_or(ConfigError::InvalidOrder)?;
+            reordered.push(host.clone());
+        }
+
+        self.hosts = reordered;
         self.persist()
     }
 
@@ -341,5 +368,56 @@ mod tests {
         let hosts = reopened_store.list();
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].id, id);
+    }
+
+    fn three_hosts(store: &mut HostStore) -> (String, String, String) {
+        let a = store.add(test_host(), None).unwrap();
+        let b = store.add(test_host(), None).unwrap();
+        let c = store.add(test_host(), None).unwrap();
+        (a, b, c)
+    }
+
+    fn ids(store: &HostStore) -> Vec<String> {
+        store.list().into_iter().map(|h| h.id).collect()
+    }
+
+    #[test]
+    fn reorder_persists_the_new_order() {
+        use_mock_keyring();
+        let dir = TempDir::new().unwrap();
+        let mut store = HostStore::open(dir.path()).unwrap();
+        let (a, b, c) = three_hosts(&mut store);
+
+        store.reorder(&[c.clone(), a.clone(), b.clone()]).unwrap();
+
+        assert_eq!(ids(&store), vec![c.clone(), a.clone(), b.clone()]);
+        let reopened = HostStore::open(dir.path()).unwrap();
+        assert_eq!(ids(&reopened), vec![c, a, b]);
+    }
+
+    #[test]
+    fn reorder_rejects_missing_extra_or_duplicate_ids() {
+        use_mock_keyring();
+        let dir = TempDir::new().unwrap();
+        let mut store = HostStore::open(dir.path()).unwrap();
+        let (a, b, c) = three_hosts(&mut store);
+        let before = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+
+        let invalid = [
+            vec![a.clone(), b.clone()],
+            vec![a.clone(), b.clone(), c.clone(), "x".to_string()],
+            vec![a.clone(), a.clone(), b.clone()],
+        ];
+        for order in invalid {
+            let result = store.reorder(&order);
+            assert!(
+                matches!(result, Err(ConfigError::InvalidOrder)),
+                "{order:?} deveria ser recusada"
+            );
+        }
+
+        assert_eq!(ids(&store), vec![a, b, c]);
+        let after = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
+        assert_eq!(before, after);
     }
 }

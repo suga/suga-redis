@@ -381,6 +381,11 @@ export function removeHost(hostId: string): Promise<void> {
 	return invoke("cmd_remove_host", { hostId });
 }
 
+/** Regrava a ordem da lista. `ids` precisa ser exatamente os hosts cadastrados. */
+export function reorderHosts(ids: string[]): Promise<void> {
+	return invoke("cmd_reorder_hosts", { ids });
+}
+
 /** Testa a conexão, devolvendo o tempo de resposta em milissegundos. */
 export function testHost(hostId: string): Promise<number> {
 	return invoke("cmd_test_host", { hostId });

@@ -142,6 +142,15 @@ contra host real**, e é assim que elas devem ser refeitas.
 
 **Interface em três idiomas** (ver *Idiomas*, abaixo).
 
+**Filtro e ordem dos hosts.** A coluna de hosts ganhou busca (nome e
+endereço, sem caixa nem acento) e pílulas de ambiente (lembradas em
+`localStorage`; a busca não). A ordem é a do `Vec` em `hosts.json` —
+`HostStore::reorder` só aceita permutação exata dos ids — e o MCP lista na
+mesma ordem. Arrastar usa **eventos de ponteiro**, não o drag-and-drop do
+HTML: o Tauri trata arquivos soltos sobre a janela e, em algumas
+plataformas, engole os eventos de DnD. A lógica fica em
+`src/lib/filtro-hosts.ts`, testável sem montar componente.
+
 ## Idiomas
 
 `core/i18n.svelte.ts` guarda o idioma em uso e `t(chave, valores)` devolve o
