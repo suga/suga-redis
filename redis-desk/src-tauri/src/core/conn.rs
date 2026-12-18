@@ -11,7 +11,7 @@ use redis::aio::MultiplexedConnection;
 use redis::cluster::ClusterClientBuilder;
 use redis::{AsyncConnectionConfig, Client};
 
-use super::cluster::{Conn, cluster_enabled, parse_cluster_slots};
+use super::cluster::{Conn, cluster_enabled, is_stale_topology, parse_cluster_slots};
 use super::config::Host;
 use super::log::{LogEntry, LogKind, LogRing, now_ms};
 
@@ -82,6 +82,11 @@ pub struct Pool {
     /// descartável — só `with_log` troca por um compartilhado (ver seu
     /// comentário).
     logs: Arc<LogRing>,
+    /// Quantos shards cada host tinha na última conexão aberta (por id).
+    /// Sobrevive a `drop_host`: serve para perguntas que não querem abrir
+    /// conexão (o relatório da última varredura, a árvore guardada em disco).
+    /// Host nunca visto é "1", o modo simples.
+    shards_seen: Mutex<HashMap<String, u32>>,
 }
 
 impl Default for Pool {
@@ -131,6 +136,7 @@ impl Pool {
             connection_timeout,
             response_timeout,
             logs: Arc::new(LogRing::new()),
+            shards_seen: Mutex::new(HashMap::new()),
         }
     }
 
@@ -157,6 +163,10 @@ impl Pool {
         }
 
         let conn = self.connect(host, db, password).await?;
+        self.shards_seen
+            .lock()
+            .unwrap()
+            .insert(host.id.clone(), conn.shards());
 
         // Outra chamada concorrente pode ter aberto a conexão primeiro
         // enquanto esperávamos `connect`; nesse caso ficamos com a que já
@@ -209,6 +219,17 @@ impl Pool {
             .lock()
             .unwrap()
             .insert((host.id.clone(), db), conn);
+    }
+
+    /// Shards do host na última conexão aberta, sem abrir nenhuma; 1 se o
+    /// host nunca foi conectado neste processo.
+    pub fn known_shards(&self, host_id: &str) -> u32 {
+        self.shards_seen
+            .lock()
+            .unwrap()
+            .get(host_id)
+            .copied()
+            .unwrap_or(1)
     }
 
     /// Se o host é cluster e quantos shards tem (1 no modo simples), a
@@ -386,14 +407,23 @@ impl Pool {
 
         match operation(conn).await {
             Ok(value) => Ok(value),
-            Err(err) => match classify(host, err) {
-                ConnError::Unreachable { .. } => {
+            Err(err) => {
+                // `MOVED`/`ASK`: a topologia guardada ficou velha. Descarta as
+                // conexões (a próxima chamada relê `CLUSTER SLOTS`) e falha
+                // esta — reenviar com a mesma topologia só repetiria o erro.
+                if is_stale_topology(&err) {
                     self.drop_host(host);
-                    let conn = self.get(host, db, password).await?;
-                    operation(conn).await.map_err(|err| classify(host, err))
+                    return Err(classify(host, err));
                 }
-                classified => Err(classified),
-            },
+                match classify(host, err) {
+                    ConnError::Unreachable { .. } => {
+                        self.drop_host(host);
+                        let conn = self.get(host, db, password).await?;
+                        operation(conn).await.map_err(|err| classify(host, err))
+                    }
+                    classified => Err(classified),
+                }
+            }
         }
     }
 
@@ -428,16 +458,22 @@ impl Pool {
 
         match operation(conn).await {
             Ok(value) => Ok(value),
-            Err(err) => match classify(host, err) {
-                ConnError::Unreachable { detail, .. } => {
+            Err(err) => {
+                if is_stale_topology(&err) {
                     self.drop_host(host);
-                    Err(ConnError::Ambiguous {
-                        key: key.to_string(),
-                        detail,
-                    })
+                    return Err(classify(host, err));
                 }
-                classified => Err(classified),
-            },
+                match classify(host, err) {
+                    ConnError::Unreachable { detail, .. } => {
+                        self.drop_host(host);
+                        Err(ConnError::Ambiguous {
+                            key: key.to_string(),
+                            detail,
+                        })
+                    }
+                    classified => Err(classified),
+                }
+            }
         }
     }
 
@@ -471,6 +507,18 @@ impl Pool {
     /// chaves. Bancos vazios não aparecem em `INFO keyspace` e por isso não
     /// aparecem no resultado.
     pub async fn db_sizes(&self, host: &Host, pw: Option<&str>) -> Result<Vec<(u8, u64)>> {
+        // Cluster: um banco só (o 0) e `INFO keyspace` mostraria apenas o nó
+        // que respondesse. `DBSIZE` o cliente de cluster manda a todos os
+        // primários e soma.
+        if self.get(host, host.db, pw).await?.is_cluster() {
+            let total: u64 = self.run(host, host.db, pw, &redis::cmd("DBSIZE")).await?;
+            return Ok(if total > 0 {
+                vec![(0, total)]
+            } else {
+                Vec::new()
+            });
+        }
+
         let mut cmd = redis::cmd("INFO");
         cmd.arg("keyspace");
 
@@ -674,6 +722,57 @@ mod tests {
             .find(|(index, _)| *index == 0)
             .map(|(_, count)| *count)
             .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn db_sizes_sums_every_node_on_cluster() {
+        use super::super::test_cluster::{CLUSTER_PORTS, cluster_host, key_on_port, wipe_prefix};
+
+        let prefix = "t4dbsize:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let mut conn = pool.get(&host, 0, None).await.unwrap();
+        for port in CLUSTER_PORTS {
+            let _: () = redis::cmd("SET")
+                .arg(format!("{prefix}{}", key_on_port(port, "dbsize")))
+                .arg("1")
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        let sizes = pool.db_sizes(&host, None).await.unwrap();
+        wipe_prefix(prefix).await;
+
+        assert_eq!(sizes.len(), 1, "cluster tem um banco só: {sizes:?}");
+        assert_eq!(sizes[0].0, 0);
+        assert!(sizes[0].1 >= 3, "soma dos nós, veio {}", sizes[0].1);
+    }
+
+    #[tokio::test]
+    async fn moved_error_drops_the_hosts_connections() {
+        let pool = Pool::new();
+        let host = test_host("Redis moved", TEST_PORT);
+        pool.get(&host, host.db, None).await.unwrap();
+        assert_eq!(pool.connections.lock().unwrap().len(), 1);
+
+        let result: Result<()> = pool
+            .with_retry(&host, host.db, None, |_conn| async {
+                Err(redis::RedisError::from((
+                    redis::ErrorKind::Server(redis::ServerErrorKind::Moved),
+                    "MOVED",
+                    "3999 127.0.0.1:7301".to_string(),
+                )))
+            })
+            .await;
+
+        // Erro de protocolo como hoje (Task 5 dá o nome certo), sem reenvio.
+        assert!(matches!(result, Err(ConnError::Protocol(_))), "{result:?}");
+        assert!(
+            pool.connections.lock().unwrap().is_empty(),
+            "a topologia velha tem que ser descartada junto com a conexão"
+        );
     }
 
     #[tokio::test]

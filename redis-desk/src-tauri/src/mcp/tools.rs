@@ -299,10 +299,17 @@ impl Tools {
         // O índice é um retrato. Responder uma pergunta da LLM com um
         // retrato velho faria o raciocínio dela sair de um dado que já não
         // vale — e, ao contrário de uma pessoa, ela não tem como desconfiar.
+        let shards = self
+            .state
+            .pool
+            .topology(&host, pw.as_deref())
+            .await
+            .map_err(|e| erro(e.into()))?
+            .1;
         let scanned_first = match self
             .state
             .index
-            .last_scan(&args.host_id, args.db)
+            .last_scan(&args.host_id, args.db, shards)
             .map_err(|e| erro(e.into()))?
         {
             Some(report) => {

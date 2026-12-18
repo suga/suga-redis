@@ -9,7 +9,10 @@ use std::sync::Arc;
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
-use redis::{Cmd, FromRedisValue, Pipeline, RedisFuture, RedisResult, Value};
+use redis::{
+    Cmd, ErrorKind, FromRedisValue, Pipeline, RedisError, RedisFuture, RedisResult,
+    ServerErrorKind, Value,
+};
 
 /// Total de slots de um Redis Cluster.
 const SLOTS: u16 = 16384;
@@ -114,6 +117,11 @@ fn text_of(value: &Value) -> Option<String> {
     }
 }
 
+/// Endereço curinga: não é onde ninguém escuta, é "qualquer interface".
+fn is_wildcard(host: &str) -> bool {
+    host == "0.0.0.0" || host == "::"
+}
+
 /// Número de um campo de `CLUSTER SLOTS` (slot ou porta).
 fn u16_of(value: &Value) -> Option<u16> {
     match value {
@@ -127,9 +135,10 @@ fn u16_of(value: &Value) -> Option<u16> {
 /// (terceiro elemento) interessa; réplicas são ignoradas. Resposta vazia ou
 /// fora desse formato é erro — um cluster sem slot nenhum não é operável.
 ///
-/// Endereço anunciado vazio ou `?` quer dizer, pelo protocolo, "o mesmo
-/// endereço pelo qual você me perguntou": vira `asked_host`, o host que o app
-/// usou para conectar. Rotear para `""` ou `?` seria inalcançável.
+/// Endereço anunciado vazio, nulo ou curinga (`0.0.0.0`, `::`) quer dizer,
+/// pelo protocolo, "o mesmo endereço pelo qual você me perguntou": vira
+/// `asked_host`, o host que o app usou para conectar. `?` é nó desconhecido
+/// e torna a topologia inutilizável (erro).
 pub fn parse_cluster_slots(value: &Value, asked_host: &str) -> Result<Topology, String> {
     let Value::Array(entries) = value else {
         return Err("resposta de CLUSTER SLOTS não é uma lista".to_string());
@@ -151,11 +160,20 @@ pub fn parse_cluster_slots(value: &Value, asked_host: &str) -> Result<Topology, 
         };
         let start = u16_of(start).ok_or_else(malformed)?;
         let end = u16_of(end).ok_or_else(malformed)?;
-        let host = primary.first().and_then(text_of).ok_or_else(malformed)?;
-        let host = if host.is_empty() || host == "?" {
-            asked_host.to_string()
-        } else {
-            host
+        let host = match primary.first() {
+            Some(Value::Nil) => String::new(),
+            other => other.and_then(text_of).ok_or_else(malformed)?,
+        };
+        // Mesma regra do redis-rs (`cluster_handling/topology.rs`): vazio,
+        // nulo ou curinga quer dizer "o endereço pelo qual você me perguntou";
+        // `?` é nó desconhecido, e topologia com nó desconhecido não serve.
+        let host = match &primary[0] {
+            Value::Nil => asked_host.to_string(),
+            _ if host.is_empty() || is_wildcard(&host) => asked_host.to_string(),
+            _ if host == "?" => {
+                return Err("CLUSTER SLOTS anunciou um nó desconhecido (?)".to_string());
+            }
+            _ => host,
         };
         let port = primary.get(1).and_then(u16_of).ok_or_else(malformed)?;
         if start > end || end >= SLOTS {
@@ -303,8 +321,128 @@ impl Conn {
         pipe: &Pipeline,
     ) -> RedisResult<Vec<RedisResult<Value>>> {
         let values = self.pipe_on(target, pipe).await?;
+        // `ignore_errors` deixaria um `MOVED`/`ASK` virar "chave não existe":
+        // topologia velha tem que falhar a varredura, não sumir com a chave.
+        fail_on_stale_topology(&values)?;
         Ok(redis::from_redis_value(Value::Array(values))?)
     }
+}
+
+/// `true` quando o erro é o servidor dizendo que o slot mudou de dono
+/// (`MOVED`) ou está migrando (`ASK`): a topologia que o app guarda ficou
+/// velha. Quem recebe isso não pode tratar como "chave inexistente".
+pub fn is_stale_topology(err: &RedisError) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::Server(ServerErrorKind::Moved) | ErrorKind::Server(ServerErrorKind::Ask)
+    )
+}
+
+/// Falha se alguma resposta da lista é `MOVED`/`ASK`. As demais respostas de
+/// erro seguem como estão (cada uma é de um comando só, quem chama decide).
+fn fail_on_stale_topology(values: &[Value]) -> RedisResult<()> {
+    for value in values {
+        if let Value::ServerError(err) = value {
+            let err: RedisError = err.clone().into();
+            if is_stale_topology(&err) {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Falha na primeira resposta de erro da lista, qualquer que seja.
+fn fail_on_any_error(values: &[Value]) -> RedisResult<()> {
+    for value in values {
+        if let Value::ServerError(err) = value {
+            return Err(err.clone().into());
+        }
+    }
+    Ok(())
+}
+
+/// Agrupa as chaves pelo primário dono do slot: `(nó, índices em keys)`,
+/// nós na ordem em que aparecem pela primeira vez. Slot sem dono é erro.
+fn group_by_owner(
+    topology: &Topology,
+    keys: &[String],
+) -> RedisResult<Vec<(NodeAddr, Vec<usize>)>> {
+    let mut groups: Vec<(NodeAddr, Vec<usize>)> = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        let owner = topology.owner_of(key.as_bytes()).ok_or_else(|| {
+            RedisError::from((ErrorKind::Client, "chave sem primário dono do slot"))
+        })?;
+        match groups.iter_mut().find(|(node, _)| node == owner) {
+            Some((_, indices)) => indices.push(index),
+            None => groups.push((owner.clone(), vec![index])),
+        }
+    }
+    Ok(groups)
+}
+
+/// Remonta, na ordem de `keys`, as respostas por nó: cada chave contribuiu
+/// com `per_key` comandos, e `replies[g]` traz os valores do grupo `g` na
+/// ordem de `groups[g].1`.
+fn reassemble(
+    groups: &[(NodeAddr, Vec<usize>)],
+    replies: Vec<Vec<Value>>,
+    key_count: usize,
+    per_key: usize,
+) -> Vec<Value> {
+    let mut merged = vec![Value::Nil; key_count * per_key];
+    for ((_, indices), values) in groups.iter().zip(replies) {
+        for (&index, chunk) in indices.iter().zip(values.chunks(per_key)) {
+            for (offset, value) in chunk.iter().enumerate() {
+                merged[index * per_key + offset] = value.clone();
+            }
+        }
+    }
+    merged
+}
+
+/// Pipeline de comandos por chave solta (cada chave contribui com o mesmo
+/// número de comandos, montados por `per_key`). No modo simples é um
+/// pipeline só, como sempre foi. No cluster, agrupa pelo dono do slot, manda
+/// um pipeline a cada primário e devolve os valores na ordem de `keys`.
+///
+/// Qualquer resposta de erro (em especial `MOVED`/`ASK`, sinal de topologia
+/// velha) falha o conjunto: nunca devolve resultado parcial como completo.
+pub async fn pipe_by_owner(
+    conn: &mut Conn,
+    keys: &[String],
+    per_key: impl Fn(&mut Pipeline, &str),
+) -> RedisResult<Vec<Value>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let topology = match conn {
+        Conn::Single(_) => {
+            let mut pipe = redis::pipe();
+            for key in keys {
+                per_key(&mut pipe, key);
+            }
+            return pipe.query_async(conn).await;
+        }
+        Conn::Cluster { topology, .. } => topology.clone(),
+    };
+
+    let mut probe = redis::pipe();
+    per_key(&mut probe, &keys[0]);
+    let per = probe.len();
+
+    let groups = group_by_owner(&topology, keys)?;
+    let mut replies = Vec::with_capacity(groups.len());
+    for (node, indices) in &groups {
+        let mut pipe = redis::pipe();
+        for &index in indices {
+            per_key(&mut pipe, &keys[index]);
+        }
+        let values = conn.pipe_on(&ScanTarget::Node(node.clone()), &pipe).await?;
+        fail_on_any_error(&values)?;
+        replies.push(values);
+    }
+    Ok(reassemble(&groups, replies, keys.len(), per))
 }
 
 impl ConnectionLike for Conn {
@@ -410,26 +548,40 @@ mod tests {
         }
     }
 
+    /// Entrada de `CLUSTER SLOTS` com o endereço anunciado dado (qualquer valor).
+    fn anuncia(endpoint: Value, start: i64, end: i64, port: i64) -> Value {
+        Value::Array(vec![
+            Value::Int(start),
+            Value::Int(end),
+            Value::Array(vec![endpoint, Value::Int(port), bulk("id")]),
+        ])
+    }
+
     #[test]
-    fn parse_cluster_slots_replaces_empty_or_unknown_endpoint_with_asked_host() {
-        let anuncia = |endpoint: &str, start: i64, end: i64, port: i64| {
-            Value::Array(vec![
-                Value::Int(start),
-                Value::Int(end),
-                Value::Array(vec![bulk(endpoint), Value::Int(port), bulk("id")]),
-            ])
-        };
+    fn parse_cluster_slots_uses_asked_host_for_empty_nil_or_wildcard_endpoint() {
+        for endpoint in [bulk(""), Value::Nil, bulk("0.0.0.0"), bulk("::")] {
+            let value = Value::Array(vec![
+                anuncia(endpoint.clone(), 0, 5460, 7300),
+                anuncia(bulk("10.0.0.9"), 5461, 16383, 7301),
+            ]);
+            let topology = parse_cluster_slots(&value, "redis.exemplo").unwrap();
+            let enderecos: Vec<String> = topology.primaries.iter().map(|n| n.to_string()).collect();
+            assert_eq!(
+                enderecos,
+                ["redis.exemplo:7300", "10.0.0.9:7301"],
+                "endpoint {endpoint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cluster_slots_rejects_unknown_node_marker() {
         let value = Value::Array(vec![
-            anuncia("", 0, 5460, 7300),
-            anuncia("?", 5461, 10922, 7301),
-            anuncia("10.0.0.9", 10923, 16383, 7302),
+            anuncia(bulk("10.0.0.9"), 0, 5460, 7300),
+            anuncia(bulk("?"), 5461, 16383, 7301),
         ]);
-        let topology = parse_cluster_slots(&value, "redis.exemplo").unwrap();
-        let enderecos: Vec<String> = topology.primaries.iter().map(|n| n.to_string()).collect();
-        assert_eq!(
-            enderecos,
-            ["redis.exemplo:7300", "redis.exemplo:7301", "10.0.0.9:7302"]
-        );
+        let err = parse_cluster_slots(&value, "redis.exemplo").unwrap_err();
+        assert!(err.contains('?') || err.contains("desconhecido"), "{err}");
     }
 
     #[test]
@@ -554,6 +706,221 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read, "v");
+        wipe_prefix(prefix).await;
+    }
+
+    /// Topologia com os donos trocados (7300->7301->7302->7300): tudo que o
+    /// app achar que é de um nó é, na verdade, de outro.
+    fn forged_topology() -> Topology {
+        let value = Value::Array(vec![
+            slot_entry(0, 5460, 7301),
+            slot_entry(5461, 10922, 7302),
+            slot_entry(10923, 16383, 7300),
+        ]);
+        parse_cluster_slots(&value, "127.0.0.1").unwrap()
+    }
+
+    fn forged(conn: Conn) -> Conn {
+        let Conn::Cluster { conn, .. } = conn else {
+            panic!("esperava cluster");
+        };
+        Conn::Cluster {
+            conn,
+            topology: Arc::new(forged_topology()),
+        }
+    }
+
+    #[test]
+    fn pipe_by_owner_keeps_the_input_order() {
+        let value = Value::Array(vec![
+            slot_entry(0, 5460, 7300),
+            slot_entry(5461, 10922, 7301),
+            slot_entry(10923, 16383, 7302),
+        ]);
+        let topology = parse_cluster_slots(&value, "127.0.0.1").unwrap();
+        // Intercalado de propósito: nós 2, 0, 1, 0, 2, 1.
+        let keys: Vec<String> = [7302, 7300, 7301, 7300, 7302, 7301]
+            .iter()
+            .enumerate()
+            .map(|(i, port)| key_on_port(*port, &format!("ord{i}")))
+            .collect();
+
+        let groups = group_by_owner(&topology, &keys).unwrap();
+        // Um grupo por nó, na ordem em que o nó aparece pela primeira vez.
+        let ports: Vec<u16> = groups.iter().map(|(node, _)| node.port).collect();
+        assert_eq!(ports, vec![7302, 7300, 7301]);
+
+        // Cada nó responde, por chave, `per_key` = 2 valores: (porta, índice
+        // da chave dentro do grupo). A remontagem tem que devolver na ordem
+        // de `keys`.
+        let replies: Vec<Vec<Value>> = groups
+            .iter()
+            .map(|(node, indices)| {
+                indices
+                    .iter()
+                    .flat_map(|i| [Value::Int(node.port as i64), Value::Int(*i as i64)])
+                    .collect()
+            })
+            .collect();
+        let merged = reassemble(&groups, replies, keys.len(), 2);
+        let expected: Vec<Value> = [7302, 7300, 7301, 7300, 7302, 7301]
+            .iter()
+            .enumerate()
+            .flat_map(|(i, port)| [Value::Int(*port as i64), Value::Int(i as i64)])
+            .collect();
+        assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn group_by_owner_fails_for_a_slot_without_owner() {
+        let value = Value::Array(vec![slot_entry(0, 100, 7300)]);
+        let topology = parse_cluster_slots(&value, "127.0.0.1").unwrap();
+        let keys = vec![key_on_port(7302, "sem-dono")];
+        assert!(group_by_owner(&topology, &keys).is_err());
+    }
+
+    #[tokio::test]
+    async fn pipe_by_owner_returns_values_in_key_order_on_cluster() {
+        let prefix = "t4pipe:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let mut conn = pool.get(&cluster_host(), 0, None).await.unwrap();
+        let keys: Vec<String> = [7302, 7300, 7301, 7300]
+            .iter()
+            .enumerate()
+            .map(|(i, port)| format!("{prefix}{}", key_on_port(*port, &format!("o{i}"))))
+            .collect();
+        for (i, key) in keys.iter().enumerate() {
+            let _: () = redis::cmd("SET")
+                .arg(key)
+                .arg(format!("v{i}"))
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        let values = pipe_by_owner(&mut conn, &keys, |pipe, key| {
+            pipe.cmd("GET").arg(key);
+            pipe.cmd("TYPE").arg(key);
+        })
+        .await
+        .unwrap();
+        assert_eq!(values.len(), 8);
+        for (i, par) in values.chunks(2).enumerate() {
+            assert_eq!(
+                redis::from_redis_value::<String>(par[0].clone()).unwrap(),
+                format!("v{i}")
+            );
+            assert_eq!(
+                redis::from_redis_value::<String>(par[1].clone()).unwrap(),
+                "string"
+            );
+        }
+        wipe_prefix(prefix).await;
+    }
+
+    #[tokio::test]
+    async fn pipe_by_owner_on_single_is_one_plain_pipeline() {
+        let pool = Pool::new();
+        let mut conn = pool.get(&standalone_host(), 0, None).await.unwrap();
+        let keys = vec!["t4single:a".to_string(), "t4single:b".to_string()];
+        let values = pipe_by_owner(&mut conn, &keys, |pipe, key| {
+            pipe.cmd("TYPE").arg(key);
+        })
+        .await
+        .unwrap();
+        assert_eq!(values.len(), 2);
+    }
+
+    fn moved_reply() -> Value {
+        redis::parse_redis_value(b"-MOVED 3999 127.0.0.1:7301\r\n").unwrap()
+    }
+
+    #[test]
+    fn moved_or_ask_inside_a_reply_list_fails_the_scan() {
+        let ask = redis::parse_redis_value(b"-ASK 3999 127.0.0.1:7301\r\n").unwrap();
+        let ok = || Value::SimpleString("string".to_string());
+
+        let err = fail_on_stale_topology(&[ok(), moved_reply(), ok()]).unwrap_err();
+        assert!(is_stale_topology(&err), "{err:?}");
+        let err = fail_on_stale_topology(&[ask]).unwrap_err();
+        assert!(is_stale_topology(&err), "{err:?}");
+
+        // Outro erro de comando (ex.: MEMORY USAGE ausente) segue individual.
+        let other = redis::parse_redis_value(b"-ERR unknown command\r\n").unwrap();
+        assert!(fail_on_stale_topology(&[ok(), other.clone()]).is_ok());
+        // Já o `pipe_by_owner`, sem `ignore_errors`, falha por qualquer erro.
+        assert!(fail_on_any_error(&[ok(), other]).is_err());
+        assert!(fail_on_any_error(&[ok(), moved_reply()]).is_err());
+        assert!(fail_on_any_error(&[ok()]).is_ok());
+    }
+
+    #[test]
+    fn stale_topology_is_only_moved_or_ask() {
+        let moved: RedisError = match moved_reply() {
+            Value::ServerError(err) => err.into(),
+            other => panic!("{other:?}"),
+        };
+        assert!(is_stale_topology(&moved));
+        assert!(!is_stale_topology(&RedisError::from((
+            ErrorKind::Client,
+            "outro"
+        ))));
+    }
+
+    /// Com a topologia forjada (donos trocados) o app manda a chave ao nó
+    /// errado. O cliente de cluster segue o `MOVED` sozinho; o que importa é
+    /// que o resultado nunca seja "chave inexistente" nem parcial: ou vem o
+    /// dado certo, ou vem erro de topologia velha.
+    #[tokio::test]
+    async fn wrong_node_never_turns_into_a_missing_key() {
+        let prefix = "t4stale:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let real = pool.get(&cluster_host(), 0, None).await.unwrap();
+        let mut conn = forged(real);
+        let key = format!("{prefix}{}", key_on_port(7300, "stale"));
+        let _: () = redis::cmd("SET")
+            .arg(&key)
+            .arg("1")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let wrong = ScanTarget::Node(NodeAddr {
+            host: "127.0.0.1".to_string(),
+            port: 7301,
+        });
+
+        let mut pipe = redis::pipe();
+        pipe.ignore_errors();
+        pipe.cmd("TYPE").arg(&key);
+        match conn.pipe_results_on(&wrong, &pipe).await {
+            Ok(replies) => assert_eq!(
+                redis::from_redis_value::<String>(replies[0].clone().unwrap()).unwrap(),
+                "string"
+            ),
+            Err(err) => assert!(is_stale_topology(&err), "{err:?}"),
+        }
+
+        let mut cmd = redis::cmd("TYPE");
+        cmd.arg(&key);
+        match conn.query_on::<String>(&wrong, &cmd).await {
+            Ok(kind) => assert_eq!(kind, "string"),
+            Err(err) => assert!(is_stale_topology(&err), "{err:?}"),
+        }
+
+        let keys = vec![key.clone()];
+        match pipe_by_owner(&mut conn, &keys, |pipe, key| {
+            pipe.cmd("TYPE").arg(key);
+        })
+        .await
+        {
+            Ok(values) => assert_eq!(
+                redis::from_redis_value::<String>(values[0].clone()).unwrap(),
+                "string"
+            ),
+            Err(err) => assert!(is_stale_topology(&err), "{err:?}"),
+        }
         wipe_prefix(prefix).await;
     }
 }

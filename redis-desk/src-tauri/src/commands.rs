@@ -606,7 +606,8 @@ pub async fn scan_tree(
         Ok((host, pw)) => {
             registrar(state, "scan_tree", host_id, Some(&host), Some(db), async {
                 let chave = (host_id.to_string(), db);
-                let vitrine = arvore_para_mostrar(state, &chave);
+                let shards = state.pool.known_shards(host_id);
+                let vitrine = arvore_para_mostrar(state, &chave, shards);
                 let fresca = Arc::new(Mutex::new(KeyTrie::new()));
 
                 if let Some(vitrine) = &vitrine {
@@ -679,7 +680,7 @@ pub async fn scan_tree(
                     // Guardar é conveniência para a PRÓXIMA abertura; uma
                     // falha aqui não pode virar erro de uma varredura que
                     // deu certo e já está na tela.
-                    let _ = state.index.save_tree(host_id, db, &bytes);
+                    let _ = state.index.save_tree(host_id, db, shards, &bytes);
                 }
                 Ok(())
             })
@@ -698,14 +699,22 @@ pub async fn scan_tree(
 /// TERMINADA que já está em memória ou, na falta dela, a guardada em disco
 /// (que passa a morar em memória a partir daqui). Uma árvore pela metade não
 /// serve — não tem idade, e as contagens dela não são de instante nenhum.
-fn arvore_para_mostrar(state: &AppState, chave: &(String, u8)) -> Option<Arc<Mutex<KeyTrie>>> {
+fn arvore_para_mostrar(
+    state: &AppState,
+    chave: &(String, u8),
+    shards: u32,
+) -> Option<Arc<Mutex<KeyTrie>>> {
     let em_memoria = state.trees.lock().unwrap().get(chave).cloned();
     if let Some(trie) = em_memoria
         && trie.lock().unwrap().feita_em.is_some()
     {
         return Some(trie);
     }
-    let bytes = state.index.load_tree(&chave.0, chave.1).ok().flatten()?;
+    let bytes = state
+        .index
+        .load_tree(&chave.0, chave.1, shards)
+        .ok()
+        .flatten()?;
     let trie = Arc::new(Mutex::new(KeyTrie::importar(&bytes)?));
     state
         .trees
@@ -1004,7 +1013,11 @@ pub async fn scan_status(state: &AppState, host_id: &str, db: u8) -> Result<Opti
         host_id,
         host.as_ref(),
         Some(db),
-        async { Ok(state.index.last_scan(host_id, db)?) },
+        async {
+            Ok(state
+                .index
+                .last_scan(host_id, db, state.pool.known_shards(host_id))?)
+        },
     )
     .await
 }
