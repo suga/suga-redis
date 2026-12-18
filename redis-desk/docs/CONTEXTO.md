@@ -84,6 +84,15 @@ npm run tauri dev
 **Sem o contêiner de teste no ar, a maioria dos testes Rust falha com
 `Connection refused`.** Ele se chama `suga-redis-test`.
 
+Há um segundo contêiner, `suga-redis-cluster-test`, para os testes do modo
+cluster: `./scripts/test-redis.sh cluster-up` (também `cluster-down` e
+`cluster-reset`). É um cluster de **três primários, sem réplicas, nas portas
+7300–7302** (não 7000: o AirPlay do macOS ocupa). É **um contêiner só**, com
+três `redis-server` dentro, porque os nós se anunciam em `127.0.0.1` e, no
+macOS, o IP interno de um contêiner não é alcançável do host. Cada nó tem o
+usuário ACL `semcluster` (senha `semcluster`, sem o comando `CLUSTER`). Os
+auxiliares de teste estão em `src-tauri/src/core/test_cluster.rs`.
+
 ```bash
 npm test                          # interface
 cd src-tauri && cargo test        # núcleo (precisa do contêiner)

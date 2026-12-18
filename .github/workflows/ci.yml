@@ -86,6 +86,12 @@ jobs:
           npm ci
           npm run build
 
+      # Cluster de três primários (7300–7302) para os testes do modo cluster.
+      # Um contêiner só, pelo mesmo script que se usa na máquina de quem
+      # desenvolve.
+      - name: cluster de teste
+        run: redis-desk/scripts/test-redis.sh cluster-up
+
       - name: formato
         working-directory: redis-desk/src-tauri
         run: cargo fmt --check
