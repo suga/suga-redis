@@ -390,6 +390,8 @@ impl Pool {
     /// O cliente de cluster não diz qual nó falhou; abre uma conexão simples
     /// a cada primário anunciado, em sequência, e nomeia o primeiro que não
     /// responde. Se todos respondem (falha passageira), o erro é de topologia.
+    /// As conexões de sondagem não ficam guardadas: a conexão ao host falhou,
+    /// e nada dela pode sobrar no pool.
     async fn unreachable_primary(
         &self,
         host: &Host,
@@ -397,12 +399,13 @@ impl Pool {
         topology: &Topology,
     ) -> ConnError {
         for primary in &topology.primaries {
-            if let Err(ConnError::ClusterNodeUnreachable { node, .. }) =
-                self.node_connection(host, password, primary).await
-            {
+            let probe = self
+                .connect_single(&node_host(host, primary), 0, password)
+                .await;
+            if let Err(ConnError::Unreachable { .. }) = probe {
                 return ConnError::ClusterNodeUnreachable {
                     host: host.name.clone(),
-                    node,
+                    node: primary.to_string(),
                 };
             }
         }
@@ -747,8 +750,8 @@ impl Pool {
     }
 
     /// Relê `CLUSTER SLOTS` pelo nó que respondeu `MOVED` (ele está vivo) e
-    /// troca a topologia da `Conn` de cluster guardada para `(host, db)`. O
-    /// cliente de cluster em si continua o mesmo: ele mantém o próprio mapa.
+    /// troca a topologia da `Conn` de cluster guardada para `(host, db)`, e o
+    /// número de shards que o pool lembra (ver `replace_topology`).
     async fn refresh_topology(
         &self,
         host: &Host,
@@ -772,13 +775,7 @@ impl Pool {
             }
         })?;
 
-        let mut connections = self.connections.lock().unwrap();
-        if let Some(Conn::Cluster {
-            topology: cached, ..
-        }) = connections.get_mut(&(host.id.clone(), db))
-        {
-            *cached = Arc::new(topology.clone());
-        }
+        self.replace_topology(host, db, topology.clone());
         Ok(topology)
     }
 
@@ -796,14 +793,9 @@ impl Pool {
             return Ok(conn.clone());
         }
 
-        let node_host = Host {
-            addr: node.host.clone(),
-            port: node.port,
-            db: 0,
-            ..host.clone()
-        };
+        let start = Instant::now();
         let conn = self
-            .connect_single(&node_host, 0, password)
+            .connect_single(&node_host(host, node), 0, password)
             .await
             .map_err(|err| match err {
                 ConnError::Unreachable { .. } => ConnError::ClusterNodeUnreachable {
@@ -812,6 +804,10 @@ impl Pool {
                 },
                 other => other,
             })?;
+        // A falha `connect_single` já registra; o sucesso fica aqui, com o
+        // nó no detalhe — sem ele, a linha seria igual à do endpoint.
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        self.log_connect(host, 0, Some(elapsed_ms), Some(format!("nó {node}")));
 
         let mut nodes = self.node_connections.lock().unwrap();
         Ok(nodes.entry(key).or_insert(conn).clone())
@@ -931,6 +927,17 @@ fn url_encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// O host cadastrado apontado para um nó do cluster: mesmo nome (para as
+/// mensagens), usuário e TLS, no banco 0 (o único do cluster).
+fn node_host(host: &Host, node: &NodeAddr) -> Host {
+    Host {
+        addr: node.host.clone(),
+        port: node.port,
+        db: 0,
+        ..host.clone()
+    }
 }
 
 /// Primário dono do slot de `key` na topologia; slot sem dono (cluster com
@@ -1609,14 +1616,35 @@ mod tests {
     /// Um servidor falso que se diz cluster (`INFO cluster`) e anuncia um
     /// único primário em `announced_port`. Devolve a porta onde escuta.
     async fn fake_cluster_announcing(announced_port: u16) -> u16 {
+        let slots = format!(
+            "*1\r\n*3\r\n:0\r\n:16383\r\n*3\r\n$9\r\n127.0.0.1\r\n:{announced_port}\r\n$2\r\nid\r\n"
+        );
+        fake_cluster(move |_| slots.clone(), false).await
+    }
+
+    /// Servidor RESP falso que se diz cluster: responde `INFO` com
+    /// `cluster_enabled:1`, `CLUSTER SLOTS` com `slots(porta própria)` e `+OK`
+    /// ao resto. Com `only_once`, atende só a primeira conexão e fecha o
+    /// socket de escuta: as seguintes são recusadas. Devolve a porta.
+    async fn fake_cluster(slots: impl Fn(u16) -> String + Send + 'static, only_once: bool) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let slots_reply = slots(port);
         tokio::spawn(async move {
+            let mut listener = Some(listener);
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
+                let Some(open) = &listener else {
+                    std::future::pending::<()>().await;
                     return;
                 };
+                let Ok((mut socket, _)) = open.accept().await else {
+                    return;
+                };
+                if only_once {
+                    listener = None;
+                }
+                let slots_reply = slots_reply.clone();
                 tokio::spawn(async move {
                     let mut pending: Vec<u8> = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -1637,9 +1665,7 @@ mod tests {
                         for command in text.split('*').filter(|c| !c.is_empty()) {
                             let command = command.to_uppercase();
                             if command.contains("SLOTS") {
-                                body.push_str(&format!(
-                                    "*1\r\n*3\r\n:0\r\n:16383\r\n*3\r\n$9\r\n127.0.0.1\r\n:{announced_port}\r\n$2\r\nid\r\n"
-                                ));
+                                body.push_str(&slots_reply);
                             } else if command.contains("INFO") {
                                 let info = "# Cluster\r\ncluster_enabled:1\r\n";
                                 body.push_str(&format!("${}\r\n{info}\r\n", info.len()));
@@ -1678,6 +1704,39 @@ mod tests {
             Err(other) => panic!("esperava ClusterNodeUnreachable, veio {other:?}"),
             Ok(_) => panic!("não devia conectar com um nó anunciado fora do ar"),
         }
+    }
+
+    /// O cliente de cluster não abre (o endpoint recusa a segunda conexão):
+    /// `unreachable_primary` nomeia o primário que não responde — e não deixa
+    /// guardada a conexão que abriu com o primário que respondeu.
+    #[tokio::test]
+    async fn unreachable_primary_names_the_node_and_keeps_no_node_connection() {
+        let fake = fake_cluster(
+            |own| {
+                format!(
+                    "*2\r\n\
+                     *3\r\n:0\r\n:5460\r\n*3\r\n$9\r\n127.0.0.1\r\n:7300\r\n$2\r\nid\r\n\
+                     *3\r\n:5461\r\n:16383\r\n*3\r\n$9\r\n127.0.0.1\r\n:{own}\r\n$2\r\nid\r\n"
+                )
+            },
+            true,
+        )
+        .await;
+        let pool = Pool::new();
+        let host = test_host("Cluster de uma conexão só", fake);
+
+        match pool.get(&host, 0, None).await {
+            Err(ConnError::ClusterNodeUnreachable { host: name, node }) => {
+                assert_eq!(name, "Cluster de uma conexão só");
+                assert_eq!(node, format!("127.0.0.1:{fake}"));
+            }
+            Err(other) => panic!("esperava ClusterNodeUnreachable, veio {other:?}"),
+            Ok(_) => panic!("não devia conectar"),
+        }
+        assert!(
+            pool.node_connections.lock().unwrap().is_empty(),
+            "a sondagem não pode deixar conexões de nó guardadas"
+        );
     }
 
     // ---- Escrita sem reenvio no cluster (run_once) ----
@@ -1755,6 +1814,37 @@ mod tests {
             has_node_connection(&pool, &host, 7302),
             "a escrita tem de ir por uma conexão simples direto ao dono do slot"
         );
+    }
+
+    #[tokio::test]
+    async fn opening_a_node_connection_is_logged_with_the_node() {
+        use super::super::test_cluster::{cluster_host, key_on_port};
+
+        let logs = Arc::new(LogRing::new());
+        let pool = Pool::new().with_log(logs.clone());
+        let mut host = cluster_host();
+        host.id = "cluster-conn-log-no".to_string();
+        let key = key_on_port(7302, "lognode");
+
+        let _: String = pool
+            .run_once(&host, 0, None, &key, |mut conn| async move {
+                redis::cmd("PING").query_async(&mut conn).await
+            })
+            .await
+            .unwrap();
+
+        let linha = logs
+            .snapshot()
+            .into_iter()
+            .find(|e| {
+                e.operation == "connect"
+                    && e.detail
+                        .as_deref()
+                        .is_some_and(|d| d.contains("127.0.0.1:7302"))
+            })
+            .unwrap_or_else(|| panic!("sem linha da conexão ao nó: {:?}", logs.snapshot()));
+        assert_eq!(linha.host, "Cluster de teste");
+        assert!(linha.duration_ms.is_some());
     }
 
     #[tokio::test]
@@ -1861,6 +1951,11 @@ mod tests {
             owner,
             Some(node(7302)),
             "a topologia guardada tem de ser relida"
+        );
+        assert_eq!(
+            pool.known_shards(&host.id),
+            Some(3),
+            "o mapa de shards acompanha a topologia relida"
         );
     }
 
