@@ -650,6 +650,8 @@ export interface SlowEntry {
 	duration_us: number;
 	command: string[];
 	client: string | null;
+	/** Primário de origem, só no modo cluster. */
+	node?: string;
 }
 
 /** Lê `INFO` do host. Não vai ao log a cada leitura — só a queda e a volta. */

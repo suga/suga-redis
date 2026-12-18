@@ -6,6 +6,8 @@
 
 use serde::Serialize;
 
+use super::cluster::ScanTarget;
+
 /// Quantos argumentos de um comando lento a tela recebe, e até quantos
 /// caracteres cada um. O resto é cortado: um `SET` lento carregaria o valor
 /// inteiro — dado de produção que a aba não tem por que exibir.
@@ -80,6 +82,10 @@ pub struct SlowEntry {
     pub duration_us: u64,
     pub command: Vec<String>,
     pub client: Option<String>,
+    /// Endereço do primário de onde a entrada veio. Só no modo cluster;
+    /// `None` (omitido na serialização) num servidor simples.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 /// Os campos `k=v` de uma linha como `calls=600,usec=…`.
@@ -247,6 +253,7 @@ pub fn parse_slowlog(value: &redis::Value) -> Vec<SlowEntry> {
                 duration_us: como_inteiro(&campos[2])? as u64,
                 command,
                 client: campos.get(4).and_then(como_texto).filter(|c| !c.is_empty()),
+                node: None,
             })
         })
         .collect()
@@ -264,6 +271,84 @@ pub fn completar_keyspace(amostra: &mut InfoSample, db: u8, dbsize: u64) {
             keys: dbsize,
             expires: None,
         });
+    }
+}
+
+/// Funde as leituras de `INFO` de todos os primários numa só (spec §6).
+/// Soma o que é volume, pega o pior caso do que é latência/fragmentação e o
+/// menor `uptime_secs` (o nó que reiniciou há menos tempo). O `run_id` vira a
+/// lista ordenada dos `run_id` dos nós: reiniciar qualquer um muda o texto, e
+/// a tela descarta as taxas calculadas entre as duas leituras.
+pub fn aggregate(samples: &[InfoSample]) -> InfoSample {
+    let Some(first) = samples.first() else {
+        return parse_info("", 0);
+    };
+    fn soma_u(it: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+        it.flatten().reduce(|a, b| a + b)
+    }
+    fn soma_f(it: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+        it.flatten().reduce(|a, b| a + b)
+    }
+    fn max_f(it: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+        it.flatten().reduce(f64::max)
+    }
+
+    let mut run_ids: Vec<&str> = samples.iter().filter_map(|s| s.run_id.as_deref()).collect();
+    run_ids.sort_unstable();
+
+    let mut commands: Vec<CommandStat> = Vec::new();
+    for cmd in samples.iter().flat_map(|s| s.commands.iter()) {
+        match commands.iter_mut().find(|c| c.name == cmd.name) {
+            Some(acc) => {
+                acc.calls += cmd.calls;
+                acc.failed_calls += cmd.failed_calls;
+                acc.rejected_calls += cmd.rejected_calls;
+                acc.usec_per_call = acc.usec_per_call.max(cmd.usec_per_call);
+                acc.p50_us = max_f([acc.p50_us, cmd.p50_us].into_iter());
+                acc.p99_us = max_f([acc.p99_us, cmd.p99_us].into_iter());
+                acc.p999_us = max_f([acc.p999_us, cmd.p999_us].into_iter());
+            }
+            None => commands.push(cmd.clone()),
+        }
+    }
+
+    let mut keyspace: Vec<DbKeys> = Vec::new();
+    for db in samples.iter().flat_map(|s| s.keyspace.iter()) {
+        match keyspace.iter_mut().find(|d| d.db == db.db) {
+            Some(acc) => {
+                acc.keys += db.keys;
+                acc.expires = soma_u([acc.expires, db.expires].into_iter());
+            }
+            None => keyspace.push(db.clone()),
+        }
+    }
+    keyspace.sort_by_key(|d| d.db);
+
+    InfoSample {
+        at_ms: samples.iter().map(|s| s.at_ms).max().unwrap_or(first.at_ms),
+        run_id: (!run_ids.is_empty()).then(|| run_ids.join(",")),
+        server: first.server.clone(),
+        uptime_secs: samples.iter().filter_map(|s| s.uptime_secs).min(),
+        role: first.role.clone(),
+        ops_per_sec: soma_f(samples.iter().map(|s| s.ops_per_sec)),
+        used_memory: soma_u(samples.iter().map(|s| s.used_memory)),
+        maxmemory: soma_u(samples.iter().map(|s| s.maxmemory)),
+        maxmemory_policy: first.maxmemory_policy.clone(),
+        connected_clients: soma_u(samples.iter().map(|s| s.connected_clients)),
+        blocked_clients: soma_u(samples.iter().map(|s| s.blocked_clients)),
+        input_kbps: soma_f(samples.iter().map(|s| s.input_kbps)),
+        output_kbps: soma_f(samples.iter().map(|s| s.output_kbps)),
+        keyspace_hits: soma_u(samples.iter().map(|s| s.keyspace_hits)),
+        keyspace_misses: soma_u(samples.iter().map(|s| s.keyspace_misses)),
+        expired_keys: soma_u(samples.iter().map(|s| s.expired_keys)),
+        evicted_keys: soma_u(samples.iter().map(|s| s.evicted_keys)),
+        memory_dataset: soma_u(samples.iter().map(|s| s.memory_dataset)),
+        memory_overhead: soma_u(samples.iter().map(|s| s.memory_overhead)),
+        memory_scripts: soma_u(samples.iter().map(|s| s.memory_scripts)),
+        fragmentation: max_f(samples.iter().map(|s| s.fragmentation)),
+        commands,
+        keyspace,
+        read_ms: samples.iter().filter_map(|s| s.read_ms).max(),
     }
 }
 
@@ -286,21 +371,33 @@ pub async fn read_info(
     pw: Option<&str>,
 ) -> Result<InfoSample, super::conn::ConnError> {
     let antes = std::time::Instant::now();
-    let texto: String = pool
+    // Cluster: um `INFO` por primário, em sequência, e a soma deles. No
+    // modo simples `scan_targets` é `[Default]` e tudo segue como sempre.
+    let textos: Vec<String> = pool
         .with_retry(host, host.db, pw, |mut conn| async move {
-            match redis::cmd("INFO")
-                .arg("everything")
-                .query_async::<String>(&mut conn)
-                .await
-            {
-                Err(err) if recusado_pelo_servidor(&err) => {
-                    redis::cmd("INFO").query_async::<String>(&mut conn).await
-                }
-                outro => outro,
+            let mut textos = Vec::new();
+            for alvo in conn.scan_targets() {
+                let texto = match conn
+                    .query_on::<String>(&alvo, redis::cmd("INFO").arg("everything"))
+                    .await
+                {
+                    Err(err) if recusado_pelo_servidor(&err) => {
+                        conn.query_on::<String>(&alvo, &redis::cmd("INFO")).await?
+                    }
+                    outro => outro?,
+                };
+                textos.push(texto);
             }
+            Ok(textos)
         })
         .await?;
-    let mut amostra = parse_info(&texto, super::log::now_ms() as i64);
+    let at_ms = super::log::now_ms() as i64;
+    let amostras: Vec<InfoSample> = textos.iter().map(|t| parse_info(t, at_ms)).collect();
+    let mut amostra = if amostras.len() == 1 {
+        amostras.into_iter().next().expect("uma amostra")
+    } else {
+        aggregate(&amostras)
+    };
     amostra.read_ms = Some(antes.elapsed().as_millis() as u64);
     if amostra.keyspace.is_empty() {
         let dbsize: u64 = pool
@@ -322,16 +419,33 @@ pub async fn read_slowlog(
     pw: Option<&str>,
 ) -> Result<Option<Vec<SlowEntry>>, super::conn::ConnError> {
     pool.with_retry(host, host.db, pw, |mut conn| async move {
-        match redis::cmd("SLOWLOG")
-            .arg("GET")
-            .arg(20)
-            .query_async::<redis::Value>(&mut conn)
-            .await
-        {
-            Ok(valor) => Ok(Some(parse_slowlog(&valor))),
-            Err(err) if recusado_pelo_servidor(&err) => Ok(None),
-            Err(err) => Err(err),
+        let alvos = conn.scan_targets();
+        let cluster = conn.is_cluster();
+        // (posição no log do próprio nó, entrada): o `at_s` é em segundos, e
+        // sem desempate um nó ocupado ocuparia os 20 lugares sozinho.
+        let mut todas: Vec<(usize, SlowEntry)> = Vec::new();
+        for alvo in alvos {
+            let mut cmd = redis::cmd("SLOWLOG");
+            cmd.arg("GET").arg(20);
+            match conn.query_on::<redis::Value>(&alvo, &cmd).await {
+                Ok(valor) => {
+                    let mut entradas = parse_slowlog(&valor);
+                    if let ScanTarget::Node(addr) = &alvo {
+                        for e in &mut entradas {
+                            e.node = Some(addr.to_string());
+                        }
+                    }
+                    todas.extend(entradas.into_iter().enumerate());
+                }
+                Err(err) if recusado_pelo_servidor(&err) => return Ok(None),
+                Err(err) => return Err(err),
+            }
         }
+        if cluster {
+            todas.sort_by(|a, b| b.1.at_s.cmp(&a.1.at_s).then(a.0.cmp(&b.0)));
+            todas.truncate(20);
+        }
+        Ok(Some(todas.into_iter().map(|(_, e)| e).collect()))
     })
     .await
 }
@@ -480,5 +594,160 @@ mod tests {
         let lidos = parse_slowlog(&redis::Value::Array(vec![entrada]));
         assert_eq!(lidos[0].command, vec!["GET".to_string(), "k".to_string()]);
         assert_eq!(lidos[0].client, None);
+    }
+
+    fn amostra(ops: &str, frag: &str, uptime: u64, run_id: &str) -> InfoSample {
+        parse_info(
+            &format!(
+                "run_id:{run_id}\r\nuptime_in_seconds:{uptime}\r\nused_memory:100\r\ninstantaneous_ops_per_sec:{ops}\r\nmem_fragmentation_ratio:{frag}\r\ndb0:keys=3,expires=1,avg_ttl=0\r\ncmdstat_get:calls=10,usec=10,usec_per_call=1.00,rejected_calls=0,failed_calls=1\r\n"
+            ),
+            1,
+        )
+    }
+
+    #[test]
+    fn aggregate_sums_counters_and_takes_worst_fragmentation() {
+        let a = amostra("10", "1.2", 500, "a");
+        let b = amostra("5", "3.4", 200, "b");
+        let total = aggregate(&[a, b]);
+        assert_eq!(total.ops_per_sec, Some(15.0));
+        assert_eq!(total.used_memory, Some(200));
+        assert_eq!(total.fragmentation, Some(3.4));
+        assert_eq!(total.uptime_secs, Some(200));
+        assert_eq!(total.keyspace[0].keys, 6);
+        assert_eq!(total.keyspace[0].expires, Some(2));
+        assert_eq!(total.commands[0].calls, 20);
+        assert_eq!(total.commands[0].failed_calls, 2);
+    }
+
+    #[test]
+    fn aggregate_run_id_changes_when_any_node_restarts() {
+        let junto = aggregate(&[amostra("1", "1", 1, "b"), amostra("1", "1", 1, "a")]);
+        assert_eq!(junto.run_id.as_deref(), Some("a,b"));
+        let reiniciado = aggregate(&[amostra("1", "1", 1, "b"), amostra("1", "1", 1, "c")]);
+        assert_ne!(junto.run_id, reiniciado.run_id);
+    }
+
+    #[test]
+    fn aggregate_keeps_none_when_every_node_hides_it() {
+        let a = parse_info("run_id:a\r\n", 1);
+        let b = parse_info("run_id:b\r\n", 1);
+        let total = aggregate(&[a, b]);
+        assert_eq!(total.used_memory, None);
+        assert_eq!(total.ops_per_sec, None);
+        assert_eq!(total.uptime_secs, None);
+        assert_eq!(total.fragmentation, None);
+    }
+
+    #[tokio::test]
+    async fn read_info_on_cluster_counts_keys_on_every_node() {
+        use crate::core::test_cluster::*;
+        let prefix = "metricas-ks:";
+        wipe_prefix(prefix).await;
+        for (i, port) in CLUSTER_PORTS.into_iter().enumerate() {
+            let key = format!("{prefix}{}", key_on_port(port, &format!("ks{i}")));
+            let _: () = redis::cmd("SET")
+                .arg(&key)
+                .arg("1")
+                .query_async(&mut raw_node(port).await)
+                .await
+                .unwrap();
+        }
+        let pool = crate::core::conn::Pool::new();
+        let info = read_info(&pool, &cluster_host(), None).await.unwrap();
+        let db0 = info.keyspace.iter().find(|d| d.db == 0).expect("db0");
+        assert!(db0.keys >= 3, "soma dos nós: {}", db0.keys);
+        // Um run_id por primário.
+        assert_eq!(info.run_id.unwrap().split(',').count(), 3);
+        wipe_prefix(prefix).await;
+    }
+
+    #[tokio::test]
+    async fn slowlog_on_cluster_tags_each_entry_with_its_node() {
+        use crate::core::test_cluster::*;
+        // Guarda a config de cada nó para restaurar mesmo se algo falhar:
+        // o cluster é compartilhado pela suíte inteira.
+        let mut originais = Vec::new();
+        for port in CLUSTER_PORTS {
+            let (_, v): (String, String) = redis::cmd("CONFIG")
+                .arg("GET")
+                .arg("slowlog-log-slower-than")
+                .query_async(&mut raw_node(port).await)
+                .await
+                .unwrap();
+            originais.push((port, v));
+        }
+        let corpo = tokio::spawn(async {
+            for port in CLUSTER_PORTS {
+                let _: () = redis::cmd("CONFIG")
+                    .arg("SET")
+                    .arg("slowlog-log-slower-than")
+                    .arg(0)
+                    .query_async(&mut raw_node(port).await)
+                    .await
+                    .unwrap();
+                // Esvazia o log: o corte em 20 não pode expulsar os comandos
+                // deste teste por causa do barulho de outros.
+                let _: () = redis::cmd("SLOWLOG")
+                    .arg("RESET")
+                    .query_async(&mut raw_node(port).await)
+                    .await
+                    .unwrap();
+            }
+            let pool = crate::core::conn::Pool::new();
+            let host = cluster_host();
+            // Aquece o pool: a conexão inicial (PING, CLUSTER SLOTS...) também
+            // vai para o log e empurraria os SET para fora do corte.
+            read_slowlog(&pool, &host, None).await.unwrap();
+            let mut chaves = Vec::new();
+            for (i, port) in CLUSTER_PORTS.into_iter().enumerate() {
+                let key = key_on_port(port, &format!("slow{i}"));
+                let _: () = redis::cmd("SET")
+                    .arg(&key)
+                    .arg("1")
+                    .query_async(&mut raw_node(port).await)
+                    .await
+                    .unwrap();
+                chaves.push((port, key));
+            }
+            let entradas = read_slowlog(&pool, &host, None).await.unwrap().unwrap();
+            assert!(entradas.len() <= 20);
+            assert!(entradas.iter().all(|e| e.node.is_some()));
+            assert!(entradas.windows(2).all(|w| w[0].at_s >= w[1].at_s));
+            // Outros testes rodam no mesmo cluster e, com o limiar em 0,
+            // podem empurrar um SET para fora do corte de 20 (o `at_s` é em
+            // segundos, sem desempate entre nós). O que aparecer tem que
+            // estar marcado com o nó certo; e algum deles tem que aparecer.
+            let mut achados = 0;
+            for (port, key) in chaves {
+                if let Some(entrada) = entradas
+                    .iter()
+                    .find(|e| e.command.iter().any(|a| a == &key))
+                {
+                    achados += 1;
+                    assert!(
+                        entrada
+                            .node
+                            .as_deref()
+                            .unwrap()
+                            .ends_with(&format!(":{port}")),
+                        "{:?}",
+                        entrada.node
+                    );
+                }
+            }
+            assert!(achados >= 1, "nenhum SET do teste no slowlog: {entradas:?}");
+        });
+        let resultado = corpo.await;
+        for (port, v) in originais {
+            let _: () = redis::cmd("CONFIG")
+                .arg("SET")
+                .arg("slowlog-log-slower-than")
+                .arg(v)
+                .query_async(&mut raw_node(port).await)
+                .await
+                .unwrap();
+        }
+        resultado.unwrap();
     }
 }
