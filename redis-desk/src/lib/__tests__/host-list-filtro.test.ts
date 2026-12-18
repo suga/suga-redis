@@ -143,3 +143,8 @@ test("host selecionado escondido pelo filtro reaparece (filtro é limpo)", async
 	expect(nomesVisiveis()).toContain("Fila principal");
 	expect(pilula(/^Todos/)).toHaveAttribute("aria-pressed", "true");
 });
+
+test("o grupo de pílulas tem nome próprio, diferente da busca", () => {
+	montar();
+	expect(screen.getByRole("group", { name: "Ambientes" })).toBeInTheDocument();
+});

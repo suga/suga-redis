@@ -111,3 +111,14 @@ test("gravarFiltro e lerFiltro fazem ida e volta, e gravar não lança", () => {
 	});
 	expect(() => gravarFiltro(new Set<Env>(["prod"]))).not.toThrow();
 });
+
+test("normalizar tira acento mas não outros sinais", async () => {
+	const { normalizar } = await import("$lib/filtro-hosts");
+	expect(normalizar("a^b`c")).toBe("a^b`c");
+	expect(normalizar("Ação")).toBe("acao");
+});
+
+test("ligar os três ambientes equivale a Todos", () => {
+	const dois = new Set<Env>(["prod", "homolog"]);
+	expect(alternarAmbiente(dois, "dev", true).size).toBe(0);
+});

@@ -15,7 +15,7 @@ export const CHAVE_FILTRO = "suga-redis.filtro-ambientes";
 export function normalizar(texto: string): string {
 	return texto
 		.normalize("NFD")
-		.replace(/\p{Diacritic}/gu, "")
+		.replace(/\p{M}/gu, "")
 		.toLowerCase()
 		.trim();
 }
@@ -54,7 +54,8 @@ export function alternarAmbiente(atual: ReadonlySet<Env>, env: Env, somar: boole
 	const proximo = new Set(atual);
 	if (proximo.has(env)) proximo.delete(env);
 	else proximo.add(env);
-	return proximo;
+	// Os três ligados é o mesmo que "Todos" — e assim a pílula acende.
+	return proximo.size === AMBIENTES.length ? new Set() : proximo;
 }
 
 /**

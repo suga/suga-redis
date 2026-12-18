@@ -174,8 +174,9 @@ impl HostStore {
             reordered.push(host.clone());
         }
 
+        self.write_hosts(&reordered)?;
         self.hosts = reordered;
-        self.persist()
+        Ok(())
     }
 
     /// Lê a senha do host no chaveiro. `Ok(None)` se não houver senha salva.
@@ -222,7 +223,14 @@ impl HostStore {
     /// Grava `hosts.json` por arquivo temporário + rename, para não
     /// corromper o cadastro se o app morrer no meio da escrita.
     fn persist(&self) -> Result<()> {
-        let content = serde_json::to_string_pretty(&self.hosts)?;
+        self.write_hosts(&self.hosts)
+    }
+
+    /// Grava uma lista qualquer em `hosts.json`. Separada de `persist` para
+    /// `reorder` gravar ANTES de trocar a memória: se a gravação falhar, a
+    /// tela e o MCP continuam vendo a mesma ordem que o arquivo tem.
+    fn write_hosts(&self, hosts: &[Host]) -> Result<()> {
+        let content = serde_json::to_string_pretty(hosts)?;
         let tmp_path = self.hosts_path.with_extension("json.tmp");
         fs::write(&tmp_path, content)?;
         fs::rename(&tmp_path, &self.hosts_path)?;
@@ -419,5 +427,20 @@ mod tests {
         assert_eq!(ids(&store), vec![a, b, c]);
         let after = std::fs::read_to_string(dir.path().join(HOSTS_FILE)).unwrap();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn reorder_keeps_memory_unchanged_when_the_file_cannot_be_written() {
+        use_mock_keyring();
+        let dir = TempDir::new().unwrap();
+        let mut store = HostStore::open(dir.path()).unwrap();
+        let (a, b, c) = three_hosts(&mut store);
+
+        // Um diretório no lugar de hosts.json faz o rename final falhar.
+        std::fs::remove_file(dir.path().join(HOSTS_FILE)).unwrap();
+        std::fs::create_dir(dir.path().join(HOSTS_FILE)).unwrap();
+
+        assert!(store.reorder(&[c.clone(), b.clone(), a.clone()]).is_err());
+        assert_eq!(ids(&store), vec![a, b, c]);
     }
 }
