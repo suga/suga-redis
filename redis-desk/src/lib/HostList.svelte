@@ -107,7 +107,24 @@
 	let ambientes = $state<Set<Env>>(lerFiltro());
 	/** Texto da busca. De propósito NÃO é lembrado: é procura do momento. */
 	let busca = $state("");
-	let visiveis = $derived(filtrarHosts(hosts, ambientes, busca));
+	/*
+	 * Ordem otimista: entre pedir `reorderHosts` e a lista nova chegar pelo
+	 * prop, a tela já mostra (e calcula a próxima troca a partir de) a
+	 * ordem pedida. Sem isso, dois Alt+↓ rápidos partiam da mesma ordem
+	 * velha e o host andava uma posição em vez de duas. A lista que chega
+	 * pelo prop é a verdade e apaga a otimista.
+	 */
+	let ordemOtimista = $state<string[] | null>(null);
+	$effect.pre(() => {
+		void hosts;
+		ordemOtimista = null;
+	});
+	let ordenados = $derived.by(() => {
+		if (!ordemOtimista) return hosts;
+		const porId = new Map(hosts.map((h) => [h.id, h]));
+		return ordemOtimista.map((id) => porId.get(id)).filter((h): h is Host => !!h);
+	});
+	let visiveis = $derived(filtrarHosts(ordenados, ambientes, busca));
 	let contagem = $derived(contarPorAmbiente(hosts));
 
 	$effect(() => {
@@ -154,17 +171,20 @@
 	);
 
 	async function salvarOrdem(ids: string[]) {
-		erroOrdem = "";
+		ordemOtimista = ids;
 		try {
 			await reorderHosts(ids);
-			onChanged();
+			erroOrdem = "";
 		} catch {
 			erroOrdem = t("ordem.erro");
 		}
+		// Recarrega nos dois casos: no erro, o cadastro pode ter mudado por
+		// fora, e insistir sobre a lista velha falharia de novo.
+		onChanged();
 	}
 
 	function moverPara(id: string, alvo: string, posicao: "antes" | "depois") {
-		const atual = hosts.map((h) => h.id);
+		const atual = ordenados.map((h) => h.id);
 		const novos = moverHost(atual, id, alvo, posicao);
 		if (novos.join() !== atual.join()) void salvarOrdem(novos);
 	}
@@ -189,8 +209,17 @@
 		arraste = { id, alvo: null, posicao: "antes" };
 	}
 
+	/** Distância da borda da lista, em px, em que o arraste rola a lista. */
+	const BORDA_DE_ROLAGEM = 32;
+	let lista = $state<HTMLElement | null>(null);
+
 	function moverArraste(ev: PointerEvent) {
 		if (!arraste) return;
+		const caixaDaLista = lista?.getBoundingClientRect();
+		if (lista && caixaDaLista && caixaDaLista.height > 0) {
+			if (ev.clientY > caixaDaLista.bottom - BORDA_DE_ROLAGEM) lista.scrollBy?.({ top: 16 });
+			else if (ev.clientY < caixaDaLista.top + BORDA_DE_ROLAGEM) lista.scrollBy?.({ top: -16 });
+		}
 		const linha = document
 			.elementFromPoint(ev.clientX, ev.clientY)
 			?.closest<HTMLElement>("li[data-id]");
@@ -337,7 +366,7 @@
 					if (ev.key === "Escape") busca = "";
 				}}
 			/>
-			<div class="pilulas" role="group" aria-label={t("hostsFiltro.busca")}>
+			<div class="pilulas" role="group" aria-label={t("hostsFiltro.ambientes")}>
 				<button
 					class="pilula"
 					aria-pressed={ambientes.size === 0}
@@ -371,7 +400,7 @@
 		{#if erroOrdem}
 			<p class="erro-ordem" role="alert">{erroOrdem}</p>
 		{/if}
-		<ul>
+		<ul bind:this={lista}>
 			{#each visiveis as host (host.id)}
 				{@const resultado = testes[host.id]}
 				{@const erroRemocao = errosRemocao[host.id]}

@@ -84,7 +84,7 @@ test("com busca preenchida a alça fica desabilitada", async () => {
 	expect(reordenou).not.toHaveBeenCalled();
 });
 
-test("falha ao salvar mostra 'Não deu para salvar a nova ordem.' e não chama onChanged", async () => {
+test("falha ao salvar mostra a mensagem", async () => {
 	reordenou.mockRejectedValue("config");
 	const { onChanged } = montar();
 
@@ -92,7 +92,6 @@ test("falha ao salvar mostra 'Não deu para salvar a nova ordem.' e não chama o
 	await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
 
 	expect(await screen.findByText("Não deu para salvar a nova ordem.")).toBeInTheDocument();
-	expect(onChanged).not.toHaveBeenCalled();
 });
 
 // --- arraste por ponteiro -------------------------------------------------
@@ -147,4 +146,51 @@ test("perder a captura sem soltar o botão cancela, não solta", async () => {
 	await fireEvent(alca, new Event("lostpointercapture"));
 	await fireEvent.pointerUp(alca, { pointerId: 1 });
 	expect(reordenou).not.toHaveBeenCalled();
+});
+
+test("falha ao salvar recarrega a lista e a mensagem some no próximo sucesso", async () => {
+	reordenou.mockRejectedValueOnce("config");
+	const { onChanged } = montar();
+
+	alcas()[0].focus();
+	await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+	expect(await screen.findByText("Não deu para salvar a nova ordem.")).toBeInTheDocument();
+	expect(onChanged).toHaveBeenCalledTimes(1);
+
+	alcas()[0].focus();
+	await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+	await vi.waitFor(() =>
+		expect(screen.queryByText("Não deu para salvar a nova ordem.")).not.toBeInTheDocument(),
+	);
+});
+
+test("Alt+↓ duas vezes antes de a lista recarregar anda duas posições", async () => {
+	reordenou.mockImplementation(() => new Promise(() => {}));
+	montar();
+
+	alcas()[0].focus();
+	await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+	// O foco acompanha a linha movida: a alça de "Alfa" agora é a segunda.
+	screen.getAllByRole("button", { name: "Arrastar para reordenar (Alt+↑/↓)" })[1].focus();
+	await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+
+	expect(reordenou).toHaveBeenNthCalledWith(1, ["b", "a", "c"]);
+	expect(reordenou).toHaveBeenNthCalledWith(2, ["b", "c", "a"]);
+});
+
+test("arrastar perto da borda de baixo rola a lista", async () => {
+	montar();
+	caixas();
+	const ul = document.querySelector("ul") as HTMLElement;
+	ul.getBoundingClientRect = () =>
+		({ top: 0, bottom: 300, height: 300, left: 0, right: 100, width: 100 }) as DOMRect;
+	const rolou = vi.fn();
+	ul.scrollBy = rolou as unknown as typeof ul.scrollBy;
+
+	const alca = alcas()[0];
+	await fireEvent.pointerDown(alca, { button: 0, pointerId: 1 });
+	sobAPonteira("c");
+	await fireEvent.pointerMove(alca, { pointerId: 1, clientX: 10, clientY: 295 });
+	expect(rolou).toHaveBeenCalled();
+	expect(rolou.mock.calls[0][0].top).toBeGreaterThan(0);
 });

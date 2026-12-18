@@ -17,6 +17,7 @@ export const ptBR = {
 	"hostsFiltro.dev": "Dev",
 	"hostsFiltro.vazio": "Nenhum host com esse filtro.",
 	"hostsFiltro.limpar": "Limpar filtro",
+	"hostsFiltro.ambientes": "Ambientes",
 	"ordem.alca": "Arrastar para reordenar (Alt+↑/↓)",
 	"ordem.erro": "Não deu para salvar a nova ordem.",
 	"estado.nuncaConectado": "nunca conectado",
