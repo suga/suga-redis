@@ -136,6 +136,7 @@ impl CommandError {
             CommandError::Conn(ConnError::Auth { .. }) => "auth",
             CommandError::Conn(ConnError::ClusterSingleDb { .. }) => "cluster_single_db",
             CommandError::Conn(ConnError::ClusterTopology { .. }) => "cluster_topology",
+            CommandError::Conn(ConnError::ClusterMoved { .. }) => "cluster_moved",
             CommandError::Conn(ConnError::KeyGone(_)) => "key_gone",
             CommandError::Index(IndexError::TooManyKeys { .. }) => "index_too_big",
             CommandError::Conn(ConnError::NotEditable { .. }) => "not_editable",
@@ -2601,6 +2602,14 @@ mod tests {
         // O anel vem do mais recente para o mais antigo: a volta é a [0].
         assert_eq!(tudo[0].kind, LogKind::Connection);
         assert!(tudo[0].detail.as_deref().unwrap_or("").contains("voltou"));
+    }
+
+    #[test]
+    fn a_cluster_topology_change_has_its_own_kind() {
+        let err = CommandError::Conn(ConnError::ClusterMoved {
+            host: "Cluster".to_string(),
+        });
+        assert_eq!(err.kind(), "cluster_moved");
     }
 
     #[test]

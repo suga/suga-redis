@@ -2167,4 +2167,30 @@ mod write_tests {
             Ok(()) => panic!("DeletePrefix não deveria ser aceita por apply_write"),
         }
     }
+
+    #[tokio::test]
+    async fn push_list_item_on_cluster_lands_once_on_the_slot_owner() {
+        use crate::core::test_cluster::{cluster_host, key_on_port, raw_node, wipe_prefix};
+
+        let prefix = "t5push:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let key = format!("{prefix}{}", key_on_port(7301, "push"));
+        let op = WriteOp::PushListItem {
+            value: text("x"),
+            front: false,
+        };
+
+        apply_write(&pool, &host, None, 0, &key, &op).await.unwrap();
+
+        let mut node = raw_node(7301).await;
+        let len: i64 = redis::cmd("LLEN")
+            .arg(&key)
+            .query_async(&mut node)
+            .await
+            .unwrap();
+        wipe_prefix(prefix).await;
+        assert_eq!(len, 1);
+    }
 }

@@ -11,7 +11,9 @@ use redis::aio::MultiplexedConnection;
 use redis::cluster::ClusterClientBuilder;
 use redis::{AsyncConnectionConfig, Client};
 
-use super::cluster::{Conn, cluster_enabled, is_stale_topology, parse_cluster_slots};
+use super::cluster::{
+    Conn, NodeAddr, Topology, cluster_enabled, is_stale_topology, parse_cluster_slots,
+};
 use super::config::Host;
 use super::log::{LogEntry, LogKind, LogRing, now_ms};
 
@@ -57,6 +59,12 @@ pub enum ConnError {
          de tentar de novo"
     )]
     Ambiguous { key: String, detail: String },
+
+    #[error(
+        "a topologia do cluster \"{host}\" mudou durante a operação. \
+         Tente de novo em instantes."
+    )]
+    ClusterMoved { host: String },
 }
 
 /// Resultado padrão das operações deste módulo.
@@ -85,6 +93,11 @@ pub struct Pool {
     /// Quantos shards cada host tinha na última conexão aberta (por id);
     /// `drop_host` o esquece, porque a topologia pode ter mudado.
     shards_seen: Mutex<HashMap<String, u32>>,
+    /// Conexões simples direto a cada nó de um cluster, por (host.id, nó).
+    /// É por elas que `run_once` escreve no cluster: o cliente de cluster
+    /// reenvia sozinho em erro de IO, e uma escrita sem reenvio não pode
+    /// passar por ele. Sempre no banco 0 (o único do cluster).
+    node_connections: Mutex<HashMap<(String, NodeAddr), MultiplexedConnection>>,
 }
 
 impl Default for Pool {
@@ -135,6 +148,7 @@ impl Pool {
             response_timeout,
             logs: Arc::new(LogRing::new()),
             shards_seen: Mutex::new(HashMap::new()),
+            node_connections: Mutex::new(HashMap::new()),
         }
     }
 
@@ -195,7 +209,12 @@ impl Pool {
             let had_connections = connections.keys().any(|(host_id, _db)| host_id == &host.id);
             connections.retain(|(host_id, _db), _conn| host_id != &host.id);
             self.shards_seen.lock().unwrap().remove(&host.id);
-            had_connections
+            // As conexões de nó do cluster (ver `run_once`) vão junto: um
+            // socket morto ou uma topologia velha valem para elas também.
+            let mut nodes = self.node_connections.lock().unwrap();
+            let had_nodes = nodes.keys().any(|(host_id, _node)| host_id == &host.id);
+            nodes.retain(|(host_id, _node), _conn| host_id != &host.id);
+            had_connections || had_nodes
         };
 
         if had_connections {
@@ -407,7 +426,9 @@ impl Pool {
                 // esta — reenviar com a mesma topologia só repetiria o erro.
                 if is_stale_topology(&err) {
                     self.drop_host(host);
-                    return Err(classify(host, err));
+                    return Err(ConnError::ClusterMoved {
+                        host: host.name.clone(),
+                    });
                 }
                 match classify(host, err) {
                     ConnError::Unreachable { .. } => {
@@ -436,6 +457,12 @@ impl Pool {
     /// mais honesta que arriscar aplicar errado ou duas vezes. `pub(crate)`
     /// pela mesma razão de `with_retry`: `core::value` precisa chamá-la
     /// diretamente.
+    ///
+    /// No cluster, a operação não passa pelo cliente de cluster — ele
+    /// reconecta e reenvia sozinho em erro de IO, justamente o que aqui não
+    /// pode acontecer. Ver `run_once_on_cluster`. `operation` é `Fn` (e não
+    /// `FnOnce`) só por causa do `MOVED`, o único caso em que ela roda duas
+    /// vezes: o servidor recusou a primeira sem aplicá-la.
     pub(crate) async fn run_once<T, F, Fut>(
         &self,
         host: &Host,
@@ -445,17 +472,26 @@ impl Pool {
         operation: F,
     ) -> Result<T>
     where
-        F: FnOnce(Conn) -> Fut,
+        F: Fn(Conn) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, redis::RedisError>>,
     {
         let conn = self.get(host, db, password).await?;
+
+        if let Some(topology) = conn.topology() {
+            let topology = topology.clone();
+            return self
+                .run_once_on_cluster(host, db, password, key, topology, &operation)
+                .await;
+        }
 
         match operation(conn).await {
             Ok(value) => Ok(value),
             Err(err) => {
                 if is_stale_topology(&err) {
                     self.drop_host(host);
-                    return Err(classify(host, err));
+                    return Err(ConnError::ClusterMoved {
+                        host: host.name.clone(),
+                    });
                 }
                 match classify(host, err) {
                     ConnError::Unreachable { detail, .. } => {
@@ -469,6 +505,132 @@ impl Pool {
                 }
             }
         }
+    }
+
+    /// `run_once` no cluster: roda a operação numa conexão simples direto ao
+    /// primário dono do slot de `key`, embrulhada como `Conn::Single`.
+    ///
+    /// - Erro de conexão: descarta tudo do host (inclusive as conexões de
+    ///   nó) e devolve `Ambiguous`, como no modo simples.
+    /// - `MOVED`: o servidor recusou sem aplicar, então é seguro tentar de
+    ///   novo — relê `CLUSTER SLOTS`, troca a topologia guardada e tenta
+    ///   UMA vez no novo dono.
+    /// - `ASK` (slot migrando) ou um segundo `MOVED`: `ClusterMoved`. Seguir
+    ///   o `ASK` exigiria `ASKING` no nó de destino; não vale o risco numa
+    ///   escrita que não pode ser repetida.
+    async fn run_once_on_cluster<T, F, Fut>(
+        &self,
+        host: &Host,
+        db: u8,
+        password: Option<&str>,
+        key: &str,
+        topology: Topology,
+        operation: &F,
+    ) -> Result<T>
+    where
+        F: Fn(Conn) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, redis::RedisError>>,
+    {
+        let owner = slot_owner(host, &topology, key)?;
+        let node = self.node_connection(host, password, &owner).await?;
+        let err = match operation(Conn::Single(node.clone())).await {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        if err.kind() != redis::ErrorKind::Server(redis::ServerErrorKind::Moved) {
+            return Err(self.fail_once_on_cluster(host, key, err));
+        }
+
+        let topology = self.refresh_topology(host, db, &owner, node).await?;
+        let owner = slot_owner(host, &topology, key)?;
+        let node = self.node_connection(host, password, &owner).await?;
+        operation(Conn::Single(node))
+            .await
+            .map_err(|err| self.fail_once_on_cluster(host, key, err))
+    }
+
+    /// Erro final de uma escrita sem reenvio no cluster. Topologia velha
+    /// (`MOVED`/`ASK`) vira `ClusterMoved`; erro de conexão vira
+    /// `Ambiguous`. Nos dois casos as conexões do host são descartadas.
+    fn fail_once_on_cluster(&self, host: &Host, key: &str, err: redis::RedisError) -> ConnError {
+        if is_stale_topology(&err) {
+            self.drop_host(host);
+            return ConnError::ClusterMoved {
+                host: host.name.clone(),
+            };
+        }
+        match classify(host, err) {
+            ConnError::Unreachable { detail, .. } => {
+                self.drop_host(host);
+                ConnError::Ambiguous {
+                    key: key.to_string(),
+                    detail,
+                }
+            }
+            classified => classified,
+        }
+    }
+
+    /// Relê `CLUSTER SLOTS` pelo nó que respondeu `MOVED` (ele está vivo) e
+    /// troca a topologia da `Conn` de cluster guardada para `(host, db)`. O
+    /// cliente de cluster em si continua o mesmo: ele mantém o próprio mapa.
+    async fn refresh_topology(
+        &self,
+        host: &Host,
+        db: u8,
+        asked: &NodeAddr,
+        mut node: MultiplexedConnection,
+    ) -> Result<Topology> {
+        let slots: redis::Value = redis::cmd("CLUSTER")
+            .arg("SLOTS")
+            .query_async(&mut node)
+            .await
+            .map_err(|err| {
+                self.drop_host(host);
+                classify(host, err)
+            })?;
+        let topology = parse_cluster_slots(&slots, &asked.host).map_err(|detail| {
+            self.drop_host(host);
+            ConnError::ClusterTopology {
+                host: host.name.clone(),
+                detail,
+            }
+        })?;
+
+        let mut connections = self.connections.lock().unwrap();
+        if let Some(Conn::Cluster {
+            topology: cached, ..
+        }) = connections.get_mut(&(host.id.clone(), db))
+        {
+            *cached = Arc::new(topology.clone());
+        }
+        Ok(topology)
+    }
+
+    /// Conexão simples ao nó `node` do cluster do host, aberta (e guardada)
+    /// na primeira vez: mesmo usuário, senha, TLS e timeouts do host, banco
+    /// 0. O nome do host segue o cadastrado, para as mensagens de erro.
+    async fn node_connection(
+        &self,
+        host: &Host,
+        password: Option<&str>,
+        node: &NodeAddr,
+    ) -> Result<MultiplexedConnection> {
+        let key = (host.id.clone(), node.clone());
+        if let Some(conn) = self.node_connections.lock().unwrap().get(&key) {
+            return Ok(conn.clone());
+        }
+
+        let node_host = Host {
+            addr: node.host.clone(),
+            port: node.port,
+            db: 0,
+            ..host.clone()
+        };
+        let conn = self.connect_single(&node_host, 0, password).await?;
+
+        let mut nodes = self.node_connections.lock().unwrap();
+        Ok(nodes.entry(key).or_insert(conn).clone())
     }
 
     /// Roda um único comando no (host, banco), reaproveitando a conexão
@@ -577,6 +739,18 @@ fn url_encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// Primário dono do slot de `key` na topologia; slot sem dono (cluster com
+/// slots descobertos) é topologia que o app não sabe operar.
+fn slot_owner(host: &Host, topology: &Topology, key: &str) -> Result<NodeAddr> {
+    topology
+        .owner_of(key.as_bytes())
+        .cloned()
+        .ok_or_else(|| ConnError::ClusterTopology {
+            host: host.name.clone(),
+            detail: format!("o slot da chave \"{key}\" não tem dono"),
+        })
 }
 
 /// Classifica um erro do driver Redis num `ConnError`, sempre citando o nome
@@ -761,8 +935,11 @@ mod tests {
             })
             .await;
 
-        // Erro de protocolo como hoje (Task 5 dá o nome certo), sem reenvio.
-        assert!(matches!(result, Err(ConnError::Protocol(_))), "{result:?}");
+        // Topologia mudou: erro com nome próprio, sem reenvio.
+        assert!(
+            matches!(result, Err(ConnError::ClusterMoved { .. })),
+            "{result:?}"
+        );
         assert!(
             pool.connections.lock().unwrap().is_empty(),
             "a topologia velha tem que ser descartada junto com a conexão"
@@ -1174,6 +1351,251 @@ mod tests {
         assert_ne!(
             id1, id2,
             "run_once deveria ter descartado a conexão morta mesmo sem tentar de novo"
+        );
+    }
+
+    // ---- Escrita sem reenvio no cluster (run_once) ----
+
+    /// Uma faixa de `CLUSTER SLOTS` forjada: `start..=end` no nó `port`.
+    fn forged_slots(entries: &[(i64, i64, i64)]) -> redis::Value {
+        redis::Value::Array(
+            entries
+                .iter()
+                .map(|&(start, end, port)| {
+                    redis::Value::Array(vec![
+                        redis::Value::Int(start),
+                        redis::Value::Int(end),
+                        redis::Value::Array(vec![
+                            redis::Value::BulkString(b"127.0.0.1".to_vec()),
+                            redis::Value::Int(port),
+                            redis::Value::BulkString(b"id".to_vec()),
+                        ]),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
+    fn node(port: u16) -> NodeAddr {
+        NodeAddr {
+            host: "127.0.0.1".to_string(),
+            port,
+        }
+    }
+
+    fn has_node_connection(pool: &Pool, host: &Host, port: u16) -> bool {
+        pool.node_connections
+            .lock()
+            .unwrap()
+            .contains_key(&(host.id.clone(), node(port)))
+    }
+
+    async fn llen_on(port: u16, key: &str) -> i64 {
+        let mut conn = super::super::test_cluster::raw_node(port).await;
+        redis::cmd("LLEN")
+            .arg(key)
+            .query_async(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_once_on_cluster_goes_to_the_slot_owner() {
+        use super::super::test_cluster::{cluster_host, key_on_port, wipe_prefix};
+
+        let prefix = "t5dono:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let key = format!("{prefix}{}", key_on_port(7302, "dono"));
+        let key_ref = &key;
+
+        let pushed: i64 = pool
+            .run_once(&host, 0, None, &key, |mut conn| async move {
+                redis::cmd("RPUSH")
+                    .arg(key_ref)
+                    .arg("x")
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await
+            .unwrap();
+
+        let len = llen_on(7302, &key).await;
+        wipe_prefix(prefix).await;
+        assert_eq!(pushed, 1);
+        assert_eq!(len, 1, "a escrita tem de estar no nó dono");
+        assert!(
+            has_node_connection(&pool, &host, 7302),
+            "a escrita tem de ir por uma conexão simples direto ao dono do slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_once_on_cluster_is_ambiguous_after_socket_death() {
+        use super::super::test_cluster::{cluster_host, key_on_port, raw_node, wipe_prefix};
+
+        // A mesma queda de rede de `run_once_reports_ambiguous_without_
+        // retrying_a_dead_connection`, no cluster: o cliente de cluster
+        // reconectaria e reenviaria sozinho; a conexão de nó não.
+        let prefix = "t5morte:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let key = format!("{prefix}{}", key_on_port(7302, "morte"));
+        let key_ref = &key;
+
+        let id: i64 = pool
+            .run_once(&host, 0, None, &key, |mut conn| async move {
+                redis::cmd("CLIENT").arg("ID").query_async(&mut conn).await
+            })
+            .await
+            .unwrap();
+        let mut killer = raw_node(7302).await;
+        let killed: i64 = redis::cmd("CLIENT")
+            .arg("KILL")
+            .arg("ID")
+            .arg(id)
+            .query_async(&mut killer)
+            .await
+            .unwrap();
+        assert_eq!(
+            killed, 1,
+            "a conexão usada por run_once tem de ser a do nó 7302"
+        );
+
+        let result = pool
+            .run_once(&host, 0, None, &key, |mut conn| async move {
+                redis::cmd("RPUSH")
+                    .arg(key_ref)
+                    .arg("x")
+                    .query_async::<i64>(&mut conn)
+                    .await
+            })
+            .await;
+
+        let len = llen_on(7302, &key).await;
+        wipe_prefix(prefix).await;
+        match result {
+            Err(ConnError::Ambiguous { key: k, .. }) => assert_eq!(k, key),
+            other => panic!("esperava ConnError::Ambiguous, veio {other:?}"),
+        }
+        assert!(len <= 1, "nunca aplicar duas vezes, veio LLEN {len}");
+        assert!(
+            !has_node_connection(&pool, &host, 7302),
+            "drop_host tem de esquecer também as conexões de nó"
+        );
+        assert!(pool.connections.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_once_retries_once_after_moved() {
+        use super::super::test_cluster::{cluster_host, key_on_port, wipe_prefix};
+
+        let prefix = "t5moved:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let key = format!("{prefix}{}", key_on_port(7302, "moved"));
+        let key_ref = &key;
+
+        // Cliente de cluster de verdade, mas a topologia guardada diz que
+        // todo slot é do 7300: a escrita vai ao nó errado e volta MOVED.
+        let Conn::Cluster { conn, .. } = pool.get(&host, 0, None).await.unwrap() else {
+            panic!("o cluster de teste tem de ser detectado como cluster");
+        };
+        let forged = parse_cluster_slots(&forged_slots(&[(0, 16383, 7300)]), "127.0.0.1").unwrap();
+        pool.inject_for_test(
+            &host,
+            0,
+            Conn::Cluster {
+                conn,
+                topology: Arc::new(forged),
+            },
+        );
+
+        let pushed: i64 = pool
+            .run_once(&host, 0, None, &key, |mut conn| async move {
+                redis::cmd("RPUSH")
+                    .arg(key_ref)
+                    .arg("x")
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await
+            .unwrap();
+
+        let len = llen_on(7302, &key).await;
+        wipe_prefix(prefix).await;
+        assert_eq!(pushed, 1);
+        assert_eq!(len, 1, "aplicada uma vez, no dono certo");
+        let cached = pool.get(&host, 0, None).await.unwrap();
+        let owner = cached.topology().unwrap().owner_of(key.as_bytes()).cloned();
+        assert_eq!(
+            owner,
+            Some(node(7302)),
+            "a topologia guardada tem de ser relida"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_once_gives_up_on_a_second_moved() {
+        use super::super::test_cluster::cluster_host;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = Pool::new();
+        let host = cluster_host();
+        let calls = AtomicUsize::new(0);
+        let calls_ref = &calls;
+
+        let result: Result<()> = pool
+            .run_once(&host, 0, None, "t5:qualquer", |_conn| async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Err(redis::RedisError::from((
+                    redis::ErrorKind::Server(redis::ServerErrorKind::Moved),
+                    "MOVED",
+                    "3999 127.0.0.1:7301".to_string(),
+                )))
+            })
+            .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "uma tentativa a mais, só");
+        match result {
+            Err(err @ ConnError::ClusterMoved { .. }) => assert_eq!(
+                err.to_string(),
+                "a topologia do cluster \"Cluster de teste\" mudou durante a operação. \
+                 Tente de novo em instantes."
+            ),
+            other => panic!("esperava ConnError::ClusterMoved, veio {other:?}"),
+        }
+        assert!(pool.connections.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_once_does_not_follow_ask() {
+        use super::super::test_cluster::cluster_host;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = Pool::new();
+        let host = cluster_host();
+        let calls = AtomicUsize::new(0);
+        let calls_ref = &calls;
+
+        let result: Result<()> = pool
+            .run_once(&host, 0, None, "t5:qualquer", |_conn| async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Err(redis::RedisError::from((
+                    redis::ErrorKind::Server(redis::ServerErrorKind::Ask),
+                    "ASK",
+                    "3999 127.0.0.1:7301".to_string(),
+                )))
+            })
+            .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(result, Err(ConnError::ClusterMoved { .. })),
+            "{result:?}"
         );
     }
 }
