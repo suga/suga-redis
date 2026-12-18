@@ -12,7 +12,8 @@ use redis::cluster::ClusterClientBuilder;
 use redis::{AsyncConnectionConfig, Client};
 
 use super::cluster::{
-    Conn, NodeAddr, Topology, cluster_enabled, is_stale_topology, parse_cluster_slots,
+    Conn, NodeAddr, Topology, ask_in, cluster_enabled, is_stale_topology, moved_in,
+    parse_cluster_slots,
 };
 use super::config::Host;
 use super::log::{LogEntry, LogKind, LogRing, now_ms};
@@ -537,7 +538,9 @@ impl Pool {
             Ok(value) => return Ok(value),
             Err(err) => err,
         };
-        if err.kind() != redis::ErrorKind::Server(redis::ServerErrorKind::Moved) {
+        // Só `MOVED` (sozinho ou dentro de um EXECABORT) garante que nada
+        // foi aplicado e que o dono é outro; com `ASK` junto, não reenvia.
+        if !moved_in(&err) || ask_in(&err) {
             return Err(self.fail_once_on_cluster(host, key, err));
         }
 
@@ -1569,6 +1572,8 @@ mod tests {
             other => panic!("esperava ConnError::ClusterMoved, veio {other:?}"),
         }
         assert!(pool.connections.lock().unwrap().is_empty());
+        assert!(!has_node_connection(&pool, &host, 7300));
+        assert!(pool.node_connections.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1597,5 +1602,7 @@ mod tests {
             matches!(result, Err(ConnError::ClusterMoved { .. })),
             "{result:?}"
         );
+        assert!(!has_node_connection(&pool, &host, 7300));
+        assert!(pool.node_connections.lock().unwrap().is_empty());
     }
 }

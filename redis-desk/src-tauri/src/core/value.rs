@@ -2193,4 +2193,81 @@ mod write_tests {
         wipe_prefix(prefix).await;
         assert_eq!(len, 1);
     }
+
+    #[tokio::test]
+    async fn remove_list_item_on_cluster_survives_a_stale_topology() {
+        use crate::core::cluster::{Conn, NodeAddr, parse_cluster_slots};
+        use crate::core::test_cluster::{cluster_host, key_on_port, raw_node, wipe_prefix};
+
+        // O MULTI/EXEC no nó errado volta MOVED em cada comando enfileirado
+        // e EXECABORT no fim; o redis-rs dobra isso num `ExecAbort`. Nada foi
+        // aplicado, então relê a topologia e tenta uma vez no dono certo.
+        let prefix = "t5remove:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let key = format!("{prefix}{}", key_on_port(7302, "remove"));
+        let mut node = raw_node(7302).await;
+        let _: i64 = redis::cmd("RPUSH")
+            .arg(&key)
+            .arg("a")
+            .arg("b")
+            .arg("c")
+            .query_async(&mut node)
+            .await
+            .unwrap();
+
+        let Conn::Cluster { conn, .. } = pool.get(&host, 0, None).await.unwrap() else {
+            panic!("o cluster de teste tem de ser detectado como cluster");
+        };
+        let forged = redis::Value::Array(vec![redis::Value::Array(vec![
+            redis::Value::Int(0),
+            redis::Value::Int(16383),
+            redis::Value::Array(vec![
+                redis::Value::BulkString(b"127.0.0.1".to_vec()),
+                redis::Value::Int(7300),
+                redis::Value::BulkString(b"id".to_vec()),
+            ]),
+        ])]);
+        let forged = parse_cluster_slots(&forged, "127.0.0.1").unwrap();
+        pool.inject_for_test(
+            &host,
+            0,
+            Conn::Cluster {
+                conn,
+                topology: std::sync::Arc::new(forged),
+            },
+        );
+
+        let result = apply_write(
+            &pool,
+            &host,
+            None,
+            0,
+            &key,
+            &WriteOp::RemoveListItem { index: 1 },
+        )
+        .await;
+
+        let items: Vec<String> = redis::cmd("LRANGE")
+            .arg(&key)
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut node)
+            .await
+            .unwrap();
+        wipe_prefix(prefix).await;
+        result.unwrap();
+        assert_eq!(items, vec!["a", "c"], "removido uma vez, só o item certo");
+        let cached = pool.get(&host, 0, None).await.unwrap();
+        let owner = cached.topology().unwrap().owner_of(key.as_bytes()).cloned();
+        assert_eq!(
+            owner,
+            Some(NodeAddr {
+                host: "127.0.0.1".to_string(),
+                port: 7302
+            }),
+            "a topologia guardada tem de ser relida"
+        );
+    }
 }

@@ -332,10 +332,36 @@ impl Conn {
 /// (`MOVED`) ou está migrando (`ASK`): a topologia que o app guarda ficou
 /// velha. Quem recebe isso não pode tratar como "chave inexistente".
 pub fn is_stale_topology(err: &RedisError) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::Server(ServerErrorKind::Moved) | ErrorKind::Server(ServerErrorKind::Ask)
-    )
+    moved_in(err) || ask_in(err)
+}
+
+/// `true` quando o erro é um `MOVED` — sozinho, ou dentro de um `MULTI`/
+/// `EXEC` abortado. No nó errado, cada comando enfileirado volta `MOVED` e
+/// o `EXEC` volta `EXECABORT`; o redis-rs dobra tudo num erro de tipo
+/// `ExecAbort`, e o `MOVED` só aparece lá dentro. `EXECABORT` garante que
+/// nada da transação foi aplicado.
+pub fn moved_in(err: &RedisError) -> bool {
+    has_server_kind(err, ServerErrorKind::Moved)
+}
+
+/// Como `moved_in`, para `ASK` (slot migrando).
+pub fn ask_in(err: &RedisError) -> bool {
+    has_server_kind(err, ServerErrorKind::Ask)
+}
+
+/// O erro é do tipo pedido, ou é uma transação abortada com algum erro
+/// interno desse tipo. Só a transação: num pipeline não atômico os outros
+/// comandos podem ter sido aplicados, e lá o tipo de fora é o que vale.
+fn has_server_kind(err: &RedisError, wanted: ServerErrorKind) -> bool {
+    if err.kind() == ErrorKind::Server(wanted) {
+        return true;
+    }
+    if err.kind() != ErrorKind::Server(ServerErrorKind::ExecAbort) {
+        return false;
+    }
+    err.clone()
+        .into_server_errors()
+        .is_some_and(|errors| errors.iter().any(|(_, inner)| inner.kind() == Some(wanted)))
 }
 
 /// Falha se alguma resposta da lista é `MOVED`/`ASK`. As demais respostas de
