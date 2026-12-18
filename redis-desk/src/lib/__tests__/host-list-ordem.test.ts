@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/svelte";
+import { fireEvent, render, screen } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
@@ -93,4 +93,58 @@ test("falha ao salvar mostra 'Não deu para salvar a nova ordem.' e não chama o
 
 	expect(await screen.findByText("Não deu para salvar a nova ordem.")).toBeInTheDocument();
 	expect(onChanged).not.toHaveBeenCalled();
+});
+
+// --- arraste por ponteiro -------------------------------------------------
+// jsdom não tem `elementFromPoint` nem layout: o teste diz qual linha está
+// "sob o ponteiro" e dá a cada linha uma caixa de 0 a 100 px de altura.
+function sobAPonteira(id: string | null) {
+	Object.defineProperty(document, "elementFromPoint", {
+		configurable: true,
+		value: () => (id ? document.querySelector(`li[data-id="${id}"]`) : null),
+	});
+}
+
+function caixas() {
+	for (const li of document.querySelectorAll("li[data-id]")) {
+		(li as HTMLElement).getBoundingClientRect = () =>
+			({ top: 0, height: 100, bottom: 100, left: 0, right: 100, width: 100 }) as DOMRect;
+	}
+}
+
+test("arrastar e soltar na metade de baixo põe depois do alvo", async () => {
+	montar();
+	caixas();
+	const alca = alcas()[0];
+	await fireEvent.pointerDown(alca, { button: 0, pointerId: 1 });
+	sobAPonteira("c");
+	await fireEvent.pointerMove(alca, { pointerId: 1, clientX: 10, clientY: 80 });
+	await fireEvent.pointerUp(alca, { pointerId: 1 });
+	await fireEvent(alca, new Event("lostpointercapture"));
+
+	expect(reordenou).toHaveBeenCalledTimes(1);
+	expect(reordenou).toHaveBeenCalledWith(["b", "c", "a"]);
+});
+
+test("soltar fora da lista não salva nada", async () => {
+	montar();
+	caixas();
+	const alca = alcas()[0];
+	await fireEvent.pointerDown(alca, { button: 0, pointerId: 1 });
+	sobAPonteira(null);
+	await fireEvent.pointerMove(alca, { pointerId: 1, clientX: 10, clientY: 80 });
+	await fireEvent.pointerUp(alca, { pointerId: 1 });
+	expect(reordenou).not.toHaveBeenCalled();
+});
+
+test("perder a captura sem soltar o botão cancela, não solta", async () => {
+	montar();
+	caixas();
+	const alca = alcas()[0];
+	await fireEvent.pointerDown(alca, { button: 0, pointerId: 1 });
+	sobAPonteira("c");
+	await fireEvent.pointerMove(alca, { pointerId: 1, clientX: 10, clientY: 20 });
+	await fireEvent(alca, new Event("lostpointercapture"));
+	await fireEvent.pointerUp(alca, { pointerId: 1 });
+	expect(reordenou).not.toHaveBeenCalled();
 });

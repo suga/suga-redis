@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from "svelte";
 	import ErroTecnico from "$lib/ErroTecnico.svelte";
 	/**
 	 * A coluna de hosts.
@@ -116,6 +117,23 @@
 	function clicarPilula(env: Env, ev: MouseEvent) {
 		ambientes = alternarAmbiente(ambientes, env, ev.metaKey || ev.ctrlKey);
 	}
+
+	/*
+	 * O host aberto nunca fica escondido pelo filtro. A pílula é lembrada
+	 * entre aberturas: com "Dev" ligada, um host de produção recém-cadastrado
+	 * abriria na área de trabalho sem aparecer na coluna, sem aviso nenhum.
+	 * Só reage à TROCA de seleção — filtrar depois, com um host aberto,
+	 * continua valendo.
+	 */
+	let ultimaSelecao: string | null = null;
+	$effect(() => {
+		const id = selectedId;
+		if (id === ultimaSelecao) return;
+		ultimaSelecao = id;
+		if (id && hosts.some((h) => h.id === id) && !untrack(() => visiveis).some((h) => h.id === id)) {
+			limparFiltro();
+		}
+	});
 
 	function limparFiltro() {
 		ambientes = new Set();
@@ -380,9 +398,7 @@
 							onpointermove={moverArraste}
 							onpointerup={soltarArraste}
 							onpointercancel={cancelarArraste}
-							onlostpointercapture={() => {
-								if (arraste) soltarArraste();
-							}}
+							onlostpointercapture={cancelarArraste}
 						>⋮⋮</button>
 						<!-- Clicar no nome conecta, igual ao botão: montar a área de
 						     trabalho sem conectar deixava a árvore aparecer (o

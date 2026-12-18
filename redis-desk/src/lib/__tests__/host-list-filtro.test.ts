@@ -121,3 +121,25 @@ test("a escolha de pílula sobrevive a remontar o componente; a busca não", asy
 	expect(screen.getByRole("searchbox")).toHaveValue("");
 	expect(nomesVisiveis()).toEqual(["Fila principal", "Sessões"]);
 });
+
+test("host selecionado escondido pelo filtro reaparece (filtro é limpo)", async () => {
+	const { rerender } = render(HostList, {
+		props: {
+			hosts,
+			selectedId: null,
+			falhaExterna: null,
+			onSelect: vi.fn(),
+			onNew: vi.fn(),
+			onEdit: vi.fn(),
+			onChanged: vi.fn(),
+			onDisconnected: vi.fn(),
+		},
+	});
+	await userEvent.click(pilula(/^Dev/));
+	expect(nomesVisiveis()).toEqual(["Local"]);
+
+	// Ex.: acabou de cadastrar um host de produção com a pílula Dev ligada.
+	await rerender({ selectedId: "a" });
+	expect(nomesVisiveis()).toContain("Fila principal");
+	expect(pilula(/^Todos/)).toHaveAttribute("aria-pressed", "true");
+});
