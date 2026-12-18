@@ -19,6 +19,8 @@ export const es: Catalogo = {
 	"hostsFiltro.dev": "Desarrollo",
 	"hostsFiltro.vazio": "Ningún host coincide con este filtro.",
 	"hostsFiltro.limpar": "Limpiar filtro",
+	"ordem.alca": "Arrastrar para reordenar (Alt+↑/↓)",
+	"ordem.erro": "No se pudo guardar el nuevo orden.",
 	"estado.nuncaConectado": "nunca conectado",
 	"estado.conectando": "conectando…",
 	"teste.respondeu": "Respondió en {ms} ms",

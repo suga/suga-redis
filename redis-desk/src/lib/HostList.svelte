@@ -14,6 +14,7 @@
 		disconnect,
 		errorMessage,
 		removeHost,
+		reorderHosts,
 		testHost,
 		type Env,
 		type Host,
@@ -25,6 +26,8 @@
 		filtrarHosts,
 		gravarFiltro,
 		lerFiltro,
+		moverHost,
+		vizinhoVisivel,
 	} from "$lib/filtro-hosts";
 
 	/**
@@ -117,6 +120,80 @@
 	function limparFiltro() {
 		ambientes = new Set();
 		busca = "";
+	}
+
+	/**
+	 * Reordenar. Com busca preenchida fica desligado: a lista é de
+	 * momento, e soltar um host "entre" dois resultados de busca não diz
+	 * onde ele deveria ficar na lista inteira. Com pílula, pode — o host
+	 * vai para antes/depois do alvo na lista completa (`moverHost`).
+	 */
+	let podeReordenar = $derived(busca.trim() === "");
+	let erroOrdem = $state("");
+	/** O arraste em curso: quem está sendo levado e onde cairia agora. */
+	let arraste = $state<{ id: string; alvo: string | null; posicao: "antes" | "depois" } | null>(
+		null,
+	);
+
+	async function salvarOrdem(ids: string[]) {
+		erroOrdem = "";
+		try {
+			await reorderHosts(ids);
+			onChanged();
+		} catch {
+			erroOrdem = t("ordem.erro");
+		}
+	}
+
+	function moverPara(id: string, alvo: string, posicao: "antes" | "depois") {
+		const atual = hosts.map((h) => h.id);
+		const novos = moverHost(atual, id, alvo, posicao);
+		if (novos.join() !== atual.join()) void salvarOrdem(novos);
+	}
+
+	function teclaNaAlca(ev: KeyboardEvent, id: string) {
+		if (!podeReordenar || !ev.altKey) return;
+		if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
+		ev.preventDefault();
+		const direcao = ev.key === "ArrowUp" ? -1 : 1;
+		const vizinho = vizinhoVisivel(visiveis, id, direcao);
+		if (vizinho) moverPara(id, vizinho, direcao === -1 ? "antes" : "depois");
+	}
+
+	/*
+	 * Arrastar com eventos de ponteiro, e não com o drag-and-drop do HTML:
+	 * o Tauri trata arquivos soltos sobre a janela e, em algumas
+	 * plataformas, isso engole os eventos de DnD do HTML.
+	 */
+	function iniciarArraste(ev: PointerEvent, id: string) {
+		if (!podeReordenar || ev.button !== 0) return;
+		(ev.currentTarget as HTMLElement).setPointerCapture?.(ev.pointerId);
+		arraste = { id, alvo: null, posicao: "antes" };
+	}
+
+	function moverArraste(ev: PointerEvent) {
+		if (!arraste) return;
+		const linha = document
+			.elementFromPoint(ev.clientX, ev.clientY)
+			?.closest<HTMLElement>("li[data-id]");
+		const alvo = linha?.dataset.id ?? null;
+		if (!linha || !alvo || alvo === arraste.id) {
+			arraste = { ...arraste, alvo: null };
+			return;
+		}
+		const caixa = linha.getBoundingClientRect();
+		const posicao = ev.clientY < caixa.top + caixa.height / 2 ? "antes" : "depois";
+		arraste = { ...arraste, alvo, posicao };
+	}
+
+	function soltarArraste() {
+		const fim = arraste;
+		arraste = null;
+		if (fim?.alvo) moverPara(fim.id, fim.alvo, fim.posicao);
+	}
+
+	function cancelarArraste() {
+		arraste = null;
 	}
 
 	/** Resultado do último teste por host: a latência, ou a falha. */
@@ -272,6 +349,9 @@
 			<button onclick={limparFiltro}>{t("hostsFiltro.limpar")}</button>
 		</div>
 	{:else}
+		{#if erroOrdem}
+			<p class="erro-ordem" role="alert">{erroOrdem}</p>
+		{/if}
 		<ul>
 			{#each visiveis as host (host.id)}
 				{@const resultado = testes[host.id]}
@@ -281,10 +361,28 @@
 				<li
 					class="linha"
 					class:selecionada={host.id === selectedId}
+					class:arrastando={arraste?.id === host.id}
+					class:cai-antes={arraste?.alvo === host.id && arraste.posicao === "antes"}
+					class:cai-depois={arraste?.alvo === host.id && arraste.posicao === "depois"}
 					style="--marca: {chrome.band}"
 					data-env={host.env}
+					data-id={host.id}
 				>
 					<div class="cabeca">
+						<button
+							class="alca"
+							aria-label={t("ordem.alca")}
+							title={t("ordem.alca")}
+							aria-disabled={!podeReordenar}
+							onkeydown={(ev) => teclaNaAlca(ev, host.id)}
+							onpointerdown={(ev) => iniciarArraste(ev, host.id)}
+							onpointermove={moverArraste}
+							onpointerup={soltarArraste}
+							onpointercancel={cancelarArraste}
+							onlostpointercapture={() => {
+								if (arraste) soltarArraste();
+							}}
+						>⋮⋮</button>
 						<!-- Clicar no nome conecta, igual ao botão: montar a área de
 						     trabalho sem conectar deixava a árvore aparecer (o
 						     `scan_tree` abre o socket por conta própria, lá no Rust)
@@ -516,7 +614,49 @@
 		min-width: 0;
 	}
 
+	/* Alça de reordenar: discreta até o hover, para não disputar com o nome. */
+	.alca {
+		flex: none;
+		padding: 0 0.15rem;
+		border: none;
+		background: transparent;
+		color: var(--muted);
+		cursor: grab;
+		touch-action: none;
+		opacity: 0.45;
+		letter-spacing: -0.15em;
+	}
+
+	.linha:hover .alca,
+	.alca:focus-visible {
+		opacity: 1;
+	}
+
+	.alca[aria-disabled="true"] {
+		cursor: default;
+		opacity: 0.15;
+	}
+
+	.arrastando {
+		opacity: 0.5;
+	}
+
+	.cai-antes {
+		box-shadow: inset 0 2px 0 var(--action);
+	}
+
+	.cai-depois {
+		box-shadow: inset 0 -2px 0 var(--action);
+	}
+
+	.erro-ordem {
+		margin: 0.5rem 0.8rem 0;
+		font-size: 0.8rem;
+		color: var(--danger, var(--text));
+	}
+
 	.abrir {
+		margin-right: auto;
 		min-width: 0;
 		padding: 0;
 		border: none;

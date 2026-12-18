@@ -19,6 +19,8 @@ export const en: Catalogo = {
 	"hostsFiltro.dev": "Development",
 	"hostsFiltro.vazio": "No host matches this filter.",
 	"hostsFiltro.limpar": "Clear filter",
+	"ordem.alca": "Drag to reorder (Alt+↑/↓)",
+	"ordem.erro": "Couldn't save the new order.",
 	"estado.nuncaConectado": "never connected",
 	"estado.conectando": "connecting…",
 	"teste.respondeu": "Answered in {ms} ms",
