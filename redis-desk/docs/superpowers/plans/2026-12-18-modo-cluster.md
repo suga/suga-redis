@@ -21,13 +21,14 @@
 - Nada fala com o Redis fora de `src-tauri/src/core/`.
 - Nada no repo cita host, cliente ou projeto real.
 - Antes de cada commit: `cd src-tauri && cargo fmt` (a CI roda `cargo fmt --check`).
-- Testes de cluster rodam contra o cluster local (Task 1) em `127.0.0.1:7000-7002`; testes atuais seguem no standalone `6399`.
+- Testes de cluster rodam contra o cluster local (Task 1) em `127.0.0.1:7300-7302`; testes atuais seguem no standalone `6399`.
 
 ## Rulings do plano sobre o spec
 
 - **`UNLINK` em massa continua um comando por lote** e deixa a biblioteca dividir por slot e somar (spec §3 pedia um `UNLINK` por nó). Motivo: o servidor recusa `UNLINK` com chaves de slots diferentes mesmo dentro de um nó (`CROSSSLOT`), então "por nó" não existe; e a semântica de `attempted` (soma dos lotes enviados, lotes na ordem da lista) não muda com a divisão interna.
 - **Topologia só por `CLUSTER SLOTS`** (spec dizia `SHARDS` com recuo para `SLOTS`). `SLOTS` existe em todas as versões de Redis/Valkey e já traz primários e faixas; `SHARDS` não acrescenta nada que o app use.
 - **Escrita sem reenvio usa uma `MultiplexedConnection` simples direto ao nó dono do slot** (cache por nó no `Pool`), não `route_command`: o cliente de cluster reenvia sozinho em erro de IO (`cluster_handling/async_connection/request.rs`), a conexão simples não.
+- **Portas do cluster de teste: 7300–7302 (e 7400–7402 com TLS)**, não 7000–7002: no macOS a porta 7000 é do receptor AirPlay.
 - **Teste de cluster com TLS usa `#insecure` só sob `cfg(test)`**: o app confia apenas nas raízes webpki, e um certificado de teste não valida nelas. O teste prova o caminho TLS do cluster (provedor `ring`, URLs `rediss://` dos nós); a validação de certificado fica fora do teste.
 
 ## Review Focus
@@ -49,10 +50,10 @@
 - Create: `src-tauri/src/core/test_cluster.rs` (`#[cfg(test)]`, declarado em `core/mod.rs`)
 
 **Interfaces:**
-- Produces: `CLUSTER_PORTS: [u16; 3] = [7000, 7001, 7002]`; `fn cluster_host() -> Host` (addr `127.0.0.1`, port `7000`, db 0, env Dev, sem TLS); `async fn raw_node(port: u16) -> MultiplexedConnection`; `fn key_on_port(port: u16, tag: &str) -> String` (devolve um nome de chave cujo slot pertence ao nó da porta, usando hash tag e `redis::cluster_routing::get_slot`); `async fn wipe_prefix(prefix: &str)` (apaga por `SCAN MATCH` em cada nó — nunca `FLUSH*` fora do script).
+- Produces: `CLUSTER_PORTS: [u16; 3] = [7300, 7301, 7302]`; `fn cluster_host() -> Host` (addr `127.0.0.1`, port `7300`, db 0, env Dev, sem TLS); `async fn raw_node(port: u16) -> MultiplexedConnection`; `fn key_on_port(port: u16, tag: &str) -> String` (devolve um nome de chave cujo slot pertence ao nó da porta, usando hash tag e `redis::cluster_routing::get_slot`); `async fn wipe_prefix(prefix: &str)` (apaga por `SCAN MATCH` em cada nó — nunca `FLUSH*` fora do script).
 
-- [ ] **Step 1:** `cluster-up` sobe **um** contêiner `suga-redis-cluster-test` (`redis:7-alpine`) rodando **três** `redis-server` (portas 7000–7002, `--cluster-enabled yes --cluster-announce-ip 127.0.0.1 --cluster-config-file nodes-<porta>.conf --appendonly no`), publica 7000–7002 no host, e roda `redis-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-replicas 0 --cluster-yes`; espera `cluster_state:ok`. Um contêiner só porque os nós precisam se achar em `127.0.0.1` (no macOS o IP interno do contêiner não é alcançável do host). Cria também o usuário ACL `semcluster` (senha `semcluster`, `on >semcluster ~* +@all -cluster`) em cada nó. `cluster-reset` roda `FLUSHALL` em cada nó.
-- [ ] **Step 2:** Rodar `scripts/test-redis.sh cluster-up && redis-cli -p 7000 cluster info | grep cluster_state`. Expected: `cluster_state:ok`.
+- [ ] **Step 1:** `cluster-up` sobe **um** contêiner `suga-redis-cluster-test` (`redis:7-alpine`) rodando **três** `redis-server` (portas 7300–7302, `--cluster-enabled yes --cluster-announce-ip 127.0.0.1 --cluster-config-file nodes-<porta>.conf --appendonly no`), publica 7300–7302 no host, e roda `redis-cli --cluster create 127.0.0.1:7300 127.0.0.1:7301 127.0.0.1:7302 --cluster-replicas 0 --cluster-yes`; espera `cluster_state:ok`. Um contêiner só porque os nós precisam se achar em `127.0.0.1` (no macOS o IP interno do contêiner não é alcançável do host). Cria também o usuário ACL `semcluster` (senha `semcluster`, `on >semcluster ~* +@all -cluster`) em cada nó. `cluster-reset` roda `FLUSHALL` em cada nó.
+- [ ] **Step 2:** Rodar `scripts/test-redis.sh cluster-up && redis-cli -p 7300 cluster info | grep cluster_state`. Expected: `cluster_state:ok`.
 - [ ] **Step 3:** Teste de fumaça em `test_cluster.rs`: `key_on_port_lands_on_that_node` — para cada porta, `CLUSTER KEYSLOT` no nó devolve um slot que `CLUSTER SLOTS` atribui àquela porta.
 - [ ] **Step 4:** `cd src-tauri && cargo test --lib core::test_cluster`. Expected: PASS. Depois `cargo test` inteiro: PASS (nada mudou no caminho simples).
 - [ ] **Step 5:** Documentar em `docs/CONTEXTO.md` → "Como rodar": o segundo contêiner, as portas e por que um contêiner só. Commit `test(cluster): local 3-node cluster for integration tests`.
@@ -93,7 +94,7 @@ Detecção em `Pool::connect`: abre a simples como hoje (o erro de `SELECT` ≠ 
 #[tokio::test] async fn cluster_db_other_than_zero_is_still_single_db_error() // cluster_host() db 1 → ClusterSingleDb
 #[tokio::test] async fn cluster_without_cluster_permission_is_topology_error() // usuário semcluster → ClusterTopology, nunca Ok
 #[tokio::test] async fn get_and_set_reach_keys_on_every_node() // key_on_port(p) para as 3 portas: SET/GET via pool
-#[tokio::test] async fn atomic_single_key_pipelines_work_on_cluster() // DEL+SET atomic numa chave do nó 7002
+#[tokio::test] async fn atomic_single_key_pipelines_work_on_cluster() // DEL+SET atomic numa chave do nó 7302
 ```
 
 - [ ] **Step 2:** `cd src-tauri && cargo test --lib core::cluster`. Expected: FAIL (módulo não existe).
@@ -132,7 +133,7 @@ Cada laço de `SCAN` vira: `for target in conn.scan_targets() { cursor = 0; loop
 #[tokio::test] async fn scan_fails_when_a_primary_is_unreachable()        // Topology com um primário falso (127.0.0.1:7999) injetado num Conn::Cluster de teste → scan_all Err, nunca Ok com 2 chaves
 ```
 
-- [ ] **Step 2:** `cargo test --lib _on_cluster scan_fails_when`. Expected: FAIL (só as chaves do nó 7000 aparecem).
+- [ ] **Step 2:** `cargo test --lib _on_cluster scan_fails_when`. Expected: FAIL (só as chaves do nó 7300 aparecem).
 - [ ] **Step 3:** Implementar o iterador e reescrever os cinco laços.
 - [ ] **Step 4:** `cargo test`. Expected: PASS, incluindo a suíte do standalone (Review Focus 3).
 - [ ] **Step 5:** fmt + clippy; commit `feat(cluster): scan every primary in sequence`.
@@ -186,7 +187,7 @@ No Cluster, `run_once` (que recebe `key`) acha o dono do slot, pega/abre uma `Mu
 - [ ] **Step 1: Testes que falham**
 
 ```rust
-#[tokio::test] async fn run_once_on_cluster_goes_to_the_slot_owner()           // RPUSH em key_on_port(7002) via run_once → LLEN no nó 7002 == 1
+#[tokio::test] async fn run_once_on_cluster_goes_to_the_slot_owner()           // RPUSH em key_on_port(7302) via run_once → LLEN no nó 7302 == 1
 #[tokio::test] async fn run_once_on_cluster_is_ambiguous_after_socket_death()  // abrir; CLIENT KILL ID da conexão de nó (como o teste de run_once atual, conn.rs ~940); RPUSH → Err(Ambiguous); LLEN <= 1
 #[tokio::test] async fn run_once_retries_once_after_moved()                    // topologia forjada apontando a chave para o nó errado → aplica uma vez no dono certo; LLEN == 1
 ```
@@ -269,7 +270,7 @@ test("faixa não mostra nada de cluster num host simples", ...)
 **Files:**
 - Modify: `src-tauri/src/mcp/tools.rs` (`DatabasesResult` ~152, `list_databases` ~274, `instructions` ~628)
 - Modify: `src-tauri/src/core/conn.rs` (`build_url`: `#[cfg(test)]` override que acrescenta `#insecure`)
-- Modify: `scripts/test-redis.sh` (`cluster-tls-up`: segundo cluster 7100–7102 com `tls-port`, `tls-cluster yes`, certificado autoassinado gerado com `openssl` no próprio script, SAN `IP:127.0.0.1`)
+- Modify: `scripts/test-redis.sh` (`cluster-tls-up`: segundo cluster 7400–7402 com `tls-port`, `tls-cluster yes`, certificado autoassinado gerado com `openssl` no próprio script, SAN `IP:127.0.0.1`)
 - Modify: `docs/CONTEXTO.md` (Arquitetura: `cluster.rs`; Fatos que custaram caro: SCAN por nó, IPs anunciados, um contêiner só, "na dúvida, simples" junto do bloco do serverless; tabela de bancos: o cluster usa só o db 0, prefixo de chave por teste), `docs/mcp-setup.md` (campos novos)
 - Test: `src-tauri/src/mcp/tools.rs`, `src-tauri/src/core/cluster.rs`
 
@@ -283,7 +284,7 @@ test("faixa não mostra nada de cluster num host simples", ...)
 #[tokio::test] async fn list_databases_reports_cluster_and_shards()   // cluster_host() → cluster: true, shards: 3; host 6399 → false, 1
 #[tokio::test] async fn count_keys_counts_every_node_on_cluster()      // 1 chave por nó com prefixo próprio → 3
 #[test]        fn instructions_explain_cluster_mode()                  // instructions contém "cluster: true" e "banco 0"
-#[tokio::test] async fn tls_cluster_connects()                         // ignora (return) se 7100 não estiver no ar; senão host tls=true na 7100 → is_cluster, SET/GET numa chave de cada nó
+#[tokio::test] async fn tls_cluster_connects()                         // ignora (return) se 7400 não estiver no ar; senão host tls=true na 7400 → is_cluster, SET/GET numa chave de cada nó
 ```
 
 - [ ] **Step 2:** `cargo test --lib list_databases_reports count_keys_counts_every instructions_explain tls_cluster`. Expected: FAIL.
