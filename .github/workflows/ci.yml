@@ -120,8 +120,13 @@ jobs:
       # encontra pronto e simplesmente abre.
       #
       # Ele nasce e morre dentro deste job, e nunca guardou nada de ninguém.
+      #
+      # `SUGA_REQUIRE_CLUSTER_TLS=1`: o cluster TLS subiu num passo acima, e
+      # aqui a ausência dele é falha — não um teste que se pula calado.
       - name: testes
         working-directory: redis-desk/src-tauri
+        env:
+          SUGA_REQUIRE_CLUSTER_TLS: "1"
         run: |
           mkdir -p "$HOME/.local/share/keyrings"
           cat > "$HOME/.local/share/keyrings/login.keyring" <<'EOF'

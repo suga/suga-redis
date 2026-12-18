@@ -90,7 +90,11 @@ pub enum ConnError {
 
 /// Tentativas por comando do cliente de cluster (a biblioteca usa 16, com
 /// espera crescente). Duas bastam para um failover curto e mantêm um nó fora
-/// do ar falhando em segundos.
+/// do ar falhando em segundos. Medido (`black_hole_node_fails_within_the_
+/// ceiling`): um nó anunciado que não responde nada (pacotes somem, sem
+/// recusa) vira `ClusterNodeUnreachable` em ~10 s — o timeout de conexão do
+/// cliente de cluster (5 s) mais o da sondagem que nomeia o nó (5 s). Porta
+/// fechada (recusa imediata) falha em milissegundos.
 const CLUSTER_CLIENT_RETRIES: u32 = 2;
 
 /// Resultado padrão das operações deste módulo.
@@ -1762,6 +1766,39 @@ mod tests {
             }
             Err(other) => panic!("esperava ClusterNodeUnreachable, veio {other:?}"),
             Ok(_) => panic!("não devia conectar com um nó anunciado fora do ar"),
+        }
+    }
+
+    /// Nó anunciado que não responde nada (black hole: 192.0.2.1, TEST-NET-1
+    /// da RFC 5737, nunca roteado). Diferente da porta fechada, aqui ninguém
+    /// recusa: só o timeout de conexão encerra a espera. O erro tem de vir
+    /// nomeando o nó, e dentro de um teto que a pessoa aguenta.
+    #[tokio::test]
+    async fn black_hole_node_fails_within_the_ceiling() {
+        let fake = fake_cluster(
+            |_| {
+                "*1\r\n*3\r\n:0\r\n:16383\r\n*3\r\n$9\r\n192.0.2.1\r\n:7999\r\n$2\r\nid\r\n"
+                    .to_string()
+            },
+            false,
+        )
+        .await;
+        let pool = Pool::new();
+        let host = test_host("Cluster com buraco negro", fake);
+
+        let started = Instant::now();
+        let result = pool.get(&host, 0, None).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "nó sem resposta levou {elapsed:?} para virar erro"
+        );
+        match result {
+            Err(ConnError::ClusterNodeUnreachable { node, .. }) => {
+                assert_eq!(node, "192.0.2.1:7999")
+            }
+            Err(other) => panic!("esperava ClusterNodeUnreachable, veio {other:?}"),
+            Ok(_) => panic!("não devia conectar"),
         }
     }
 

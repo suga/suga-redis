@@ -161,20 +161,18 @@ pub fn parse_cluster_slots(value: &Value, asked_host: &str) -> Result<Topology, 
         };
         let start = u16_of(start).ok_or_else(malformed)?;
         let end = u16_of(end).ok_or_else(malformed)?;
-        let host = match primary.first() {
-            Some(Value::Nil) => String::new(),
-            other => other.and_then(text_of).ok_or_else(malformed)?,
-        };
         // Mesma regra do redis-rs (`cluster_handling/topology.rs`): vazio,
         // nulo ou curinga quer dizer "o endereço pelo qual você me perguntou";
         // `?` é nó desconhecido, e topologia com nó desconhecido não serve.
-        let host = match &primary[0] {
-            Value::Nil => asked_host.to_string(),
-            _ if host.is_empty() || is_wildcard(&host) => asked_host.to_string(),
-            _ if host == "?" => {
-                return Err("CLUSTER SLOTS anunciou um nó desconhecido (?)".to_string());
-            }
-            _ => host,
+        let host = match primary.first() {
+            Some(Value::Nil) => asked_host.to_string(),
+            other => match other.and_then(text_of).ok_or_else(malformed)? {
+                host if host.is_empty() || is_wildcard(&host) => asked_host.to_string(),
+                host if host == "?" => {
+                    return Err("CLUSTER SLOTS anunciou um nó desconhecido (?)".to_string());
+                }
+                host => host,
+            },
         };
         let port = primary.get(1).and_then(u16_of).ok_or_else(malformed)?;
         if start > end || end >= SLOTS {
@@ -354,8 +352,11 @@ pub fn ask_in(err: &RedisError) -> bool {
 }
 
 /// O erro é do tipo pedido, ou é uma transação abortada com algum erro
-/// interno desse tipo. Só a transação: num pipeline não atômico os outros
-/// comandos podem ter sido aplicados, e lá o tipo de fora é o que vale.
+/// interno desse tipo. Só a transação é aberta: num pipeline não atômico os
+/// outros comandos podem ter sido aplicados, e o erro que chega aqui é o do
+/// PRIMEIRO comando que falhou (o redis-rs devolve só ele) — é o tipo de fora
+/// que vale. `run_once` só recebe comando único ou `MULTI`/`EXEC`, nunca um
+/// pipeline não atômico, então ali a regra não perde nada.
 fn has_server_kind(err: &RedisError, wanted: ServerErrorKind) -> bool {
     if err.kind() == ErrorKind::Server(wanted) {
         return true;
@@ -411,6 +412,14 @@ fn group_by_owner(
     Ok(groups)
 }
 
+/// `per_key` que não monta comando nenhum: defeito de quem chama.
+fn no_command_per_key() -> RedisError {
+    RedisError::from((
+        ErrorKind::Client,
+        "pipeline por chave sem nenhum comando por chave",
+    ))
+}
+
 /// Remonta, na ordem de `keys`, as respostas por nó: cada chave contribuiu
 /// com `per_key` comandos, e `replies[g]` traz os valores do grupo `g` na
 /// ordem de `groups[g].1`.
@@ -419,7 +428,10 @@ fn reassemble(
     replies: Vec<Vec<Value>>,
     key_count: usize,
     per_key: usize,
-) -> Vec<Value> {
+) -> RedisResult<Vec<Value>> {
+    if per_key == 0 {
+        return Err(no_command_per_key());
+    }
     let mut merged = vec![Value::Nil; key_count * per_key];
     for ((_, indices), values) in groups.iter().zip(replies) {
         for (&index, chunk) in indices.iter().zip(values.chunks(per_key)) {
@@ -428,7 +440,7 @@ fn reassemble(
             }
         }
     }
-    merged
+    Ok(merged)
 }
 
 /// Pipeline de comandos por chave solta (cada chave contribui com o mesmo
@@ -460,6 +472,9 @@ pub async fn pipe_by_owner(
     let mut probe = redis::pipe();
     per_key(&mut probe, &keys[0]);
     let per = probe.len();
+    if per == 0 {
+        return Err(no_command_per_key());
+    }
 
     let groups = group_by_owner(&topology, keys)?;
     let mut replies = Vec::with_capacity(groups.len());
@@ -472,7 +487,7 @@ pub async fn pipe_by_owner(
         fail_on_any_error(&values)?;
         replies.push(values);
     }
-    Ok(reassemble(&groups, replies, keys.len(), per))
+    reassemble(&groups, replies, keys.len(), per)
 }
 
 impl ConnectionLike for Conn {
@@ -614,52 +629,122 @@ mod tests {
         assert!(err.contains('?') || err.contains("desconhecido"), "{err}");
     }
 
-    /// Cluster com TLS (`scripts/test-redis.sh cluster-tls-up`, 7400–7402).
-    /// Sem ele no ar o teste não roda: é opcional na máquina de quem
-    /// desenvolve, e a CI sobe o cluster antes.
+    /// Portas do cluster de teste com TLS (`scripts/test-redis.sh
+    /// cluster-tls-up`). Próprias, e não derivadas de `CLUSTER_PORTS`: são
+    /// outro cluster, com a própria topologia.
+    const TLS_CLUSTER_PORTS: [u16; 3] = [7400, 7401, 7402];
+
+    /// Cluster com TLS. Sem ele no ar o teste não roda — é opcional na
+    /// máquina de quem desenvolve —, a não ser com
+    /// `SUGA_REQUIRE_CLUSTER_TLS=1` (a CI define): aí a ausência é falha.
     #[tokio::test]
     async fn tls_cluster_connects() {
-        if tokio::net::TcpStream::connect("127.0.0.1:7400")
+        let no_ar = tokio::net::TcpStream::connect(("127.0.0.1", TLS_CLUSTER_PORTS[0]))
             .await
-            .is_err()
-        {
+            .is_ok();
+        if !no_ar {
+            if std::env::var("SUGA_REQUIRE_CLUSTER_TLS").as_deref() == Ok("1") {
+                panic!("SUGA_REQUIRE_CLUSTER_TLS=1, mas o cluster TLS está fora do ar");
+            }
             eprintln!("tls_cluster_connects ignorado: cluster TLS fora do ar (cluster-tls-up)");
             return;
         }
-        let ports = [7400u16, 7401, 7402];
         let mut host = cluster_host();
         host.id = "cluster-rs-tls".to_string();
-        host.port = ports[0];
+        host.port = TLS_CLUSTER_PORTS[0];
         host.tls = true;
 
         let pool = Pool::new();
-        let mut conn = pool.get(&host, 0, None).await.unwrap();
+        let conn = pool.get(&host, 0, None).await.unwrap();
         assert!(conn.is_cluster());
         assert_eq!(conn.shards(), 3);
 
-        // Uma chave por nó: prova que o cliente abre TLS para todos os primários.
-        for (index, port) in ports.iter().enumerate() {
-            let key = format!("t8tls:{}", {
-                let alvo = CLUSTER_PORTS[index];
-                key_on_port(alvo, "tls")
-            });
-            let _: () = redis::cmd("SET")
-                .arg(&key)
-                .arg("v")
-                .query_async(&mut conn)
-                .await
-                .unwrap_or_else(|e| panic!("SET no nó {port}: {e}"));
-            let lido: String = redis::cmd("GET")
-                .arg(&key)
-                .query_async(&mut conn)
-                .await
-                .unwrap();
-            assert_eq!(lido, "v");
-            let _: i64 = redis::cmd("DEL")
-                .arg(&key)
-                .query_async(&mut conn)
-                .await
-                .unwrap();
+        // Uma chave por nó, com o dono tirado da topologia do PRÓPRIO cluster
+        // TLS: prova que o cliente abre TLS para todos os primários.
+        let topology = conn.topology().unwrap().clone();
+        let chaves: Vec<(u16, String)> = TLS_CLUSTER_PORTS
+            .iter()
+            .map(|&port| {
+                let alvo = (0u32..)
+                    .map(|n| format!("t8tls:{{tls-{n}}}"))
+                    .find(|k| {
+                        topology
+                            .owner_of(k.as_bytes())
+                            .is_some_and(|o| o.port == port)
+                    })
+                    .expect("alguma chave cai no nó");
+                (port, alvo)
+            })
+            .collect();
+
+        let corpo = {
+            let chaves = chaves.clone();
+            let mut conn = conn.clone();
+            tokio::spawn(async move {
+                for (port, key) in &chaves {
+                    let _: () = redis::cmd("SET")
+                        .arg(key)
+                        .arg("v")
+                        .query_async(&mut conn)
+                        .await
+                        .unwrap_or_else(|e| panic!("SET no nó {port}: {e}"));
+                    let lido: String = redis::cmd("GET")
+                        .arg(key)
+                        .query_async(&mut conn)
+                        .await
+                        .unwrap();
+                    assert_eq!(lido, "v");
+                }
+            })
+            .await
+        };
+
+        // Limpa mesmo se o corpo entrou em pânico.
+        let mut conn = conn;
+        for (_, key) in &chaves {
+            let _: redis::RedisResult<i64> =
+                redis::cmd("DEL").arg(key).query_async(&mut conn).await;
+        }
+        corpo.unwrap();
+    }
+
+    #[test]
+    fn parse_cluster_slots_ignores_replicas() {
+        // Faixa com primário 7300 e uma réplica 7310 logo depois.
+        let value = Value::Array(vec![Value::Array(vec![
+            Value::Int(0),
+            Value::Int(16383),
+            Value::Array(vec![bulk("127.0.0.1"), Value::Int(7300), bulk("p")]),
+            Value::Array(vec![bulk("127.0.0.1"), Value::Int(7310), bulk("r")]),
+        ])]);
+        let topology = parse_cluster_slots(&value, "h").unwrap();
+        assert_eq!(topology.shards(), 1);
+        assert_eq!(topology.primaries[0].port, 7300);
+    }
+
+    #[test]
+    fn parse_cluster_slots_dedups_a_primary_with_two_ranges() {
+        let value = Value::Array(vec![
+            slot_entry(0, 100, 7300),
+            slot_entry(101, 8000, 7301),
+            slot_entry(8001, 16383, 7300),
+        ]);
+        let topology = parse_cluster_slots(&value, "h").unwrap();
+        assert_eq!(topology.shards(), 2, "{topology:?}");
+        let ports: Vec<u16> = topology.primaries.iter().map(|n| n.port).collect();
+        assert_eq!(ports, vec![7300, 7301]);
+        let ultimo = key_on_port(7302, "faixa2");
+        assert_eq!(topology.owner_of(ultimo.as_bytes()).unwrap().port, 7300);
+    }
+
+    #[test]
+    fn parse_cluster_slots_rejects_invalid_ranges() {
+        for (start, end) in [(10, 5), (0, 16384), (16384, 16384), (-1, 5)] {
+            let value = Value::Array(vec![slot_entry(start, end, 7300)]);
+            assert!(
+                parse_cluster_slots(&value, "h").is_err(),
+                "faixa {start}..{end} devia ser recusada"
+            );
         }
     }
 
@@ -907,13 +992,24 @@ mod tests {
                     .collect()
             })
             .collect();
-        let merged = reassemble(&groups, replies, keys.len(), 2);
+        let merged = reassemble(&groups, replies, keys.len(), 2).unwrap();
         let expected: Vec<Value> = [7302, 7300, 7301, 7300, 7302, 7301]
             .iter()
             .enumerate()
             .flat_map(|(i, port)| [Value::Int(*port as i64), Value::Int(i as i64)])
             .collect();
         assert_eq!(merged, expected);
+    }
+
+    /// `per_key` que não monta comando nenhum é defeito de quem chama: erro
+    /// de cliente, não pânico (`chunks(0)` entra em pânico).
+    #[test]
+    fn reassemble_with_no_command_per_key_is_a_client_error() {
+        let topology = crate::core::test_cluster::topology_of(&[(0, 16383, 7300)]);
+        let keys = vec![key_on_port(7300, "zero")];
+        let groups = group_by_owner(&topology, &keys).unwrap();
+        let err = reassemble(&groups, vec![Vec::new()], keys.len(), 0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Client);
     }
 
     #[test]
@@ -969,12 +1065,32 @@ mod tests {
         let pool = Pool::new();
         let mut conn = pool.get(&standalone_host(), 0, None).await.unwrap();
         let keys = vec!["t4single:a".to_string(), "t4single:b".to_string()];
+        let _: () = redis::cmd("SET")
+            .arg(&keys[0])
+            .arg("x")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("DEL")
+            .arg(&keys[1])
+            .query_async(&mut conn)
+            .await
+            .unwrap();
         let values = pipe_by_owner(&mut conn, &keys, |pipe, key| {
             pipe.cmd("TYPE").arg(key);
         })
         .await
         .unwrap();
-        assert_eq!(values.len(), 2);
+        let _: () = redis::cmd("DEL")
+            .arg(&keys[0])
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let tipos: Vec<String> = values
+            .into_iter()
+            .map(|v| redis::from_redis_value(v).unwrap())
+            .collect();
+        assert_eq!(tipos, ["string", "none"], "na ordem de keys");
     }
 
     fn moved_reply() -> Value {
@@ -1014,9 +1130,8 @@ mod tests {
     }
 
     /// Com a topologia forjada (donos trocados) o app manda a chave ao nó
-    /// errado. O cliente de cluster segue o `MOVED` sozinho; o que importa é
-    /// que o resultado nunca seja "chave inexistente" nem parcial: ou vem o
-    /// dado certo, ou vem erro de topologia velha.
+    /// errado. O cliente de cluster segue o `MOVED` sozinho, então o resultado
+    /// tem de ser o dado certo — nunca "chave inexistente" nem parcial.
     #[tokio::test]
     async fn wrong_node_never_turns_into_a_missing_key() {
         let prefix = "t4stale:";
@@ -1039,33 +1154,27 @@ mod tests {
         let mut pipe = redis::pipe();
         pipe.ignore_errors();
         pipe.cmd("TYPE").arg(&key);
-        match conn.pipe_results_on(&wrong, &pipe).await {
-            Ok(replies) => assert_eq!(
-                redis::from_redis_value::<String>(replies[0].clone().unwrap()).unwrap(),
-                "string"
-            ),
-            Err(err) => assert!(is_stale_topology(&err), "{err:?}"),
-        }
+        let replies = conn.pipe_results_on(&wrong, &pipe).await;
 
         let mut cmd = redis::cmd("TYPE");
         cmd.arg(&key);
-        match conn.query_on::<String>(&wrong, &cmd).await {
-            Ok(kind) => assert_eq!(kind, "string"),
-            Err(err) => assert!(is_stale_topology(&err), "{err:?}"),
-        }
+        let kind = conn.query_on::<String>(&wrong, &cmd).await;
 
         let keys = vec![key.clone()];
-        match pipe_by_owner(&mut conn, &keys, |pipe, key| {
+        let values = pipe_by_owner(&mut conn, &keys, |pipe, key| {
             pipe.cmd("TYPE").arg(key);
         })
-        .await
-        {
-            Ok(values) => assert_eq!(
-                redis::from_redis_value::<String>(values[0].clone()).unwrap(),
-                "string"
-            ),
-            Err(err) => assert!(is_stale_topology(&err), "{err:?}"),
-        }
+        .await;
         wipe_prefix(prefix).await;
+
+        assert_eq!(
+            redis::from_redis_value::<String>(replies.unwrap()[0].clone().unwrap()).unwrap(),
+            "string"
+        );
+        assert_eq!(kind.unwrap(), "string");
+        assert_eq!(
+            redis::from_redis_value::<String>(values.unwrap()[0].clone()).unwrap(),
+            "string"
+        );
     }
 }
