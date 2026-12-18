@@ -1744,8 +1744,8 @@ fn build_restore_pipeline(
 mod tests {
     use super::*;
     use crate::core::bulk::UNLINK_BATCH;
+    use crate::core::cluster::Conn;
     use crate::core::conn::Pool;
-    use redis::aio::MultiplexedConnection;
 
     fn test_host() -> Host {
         Host {
@@ -1770,7 +1770,7 @@ mod tests {
         }
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }
@@ -2666,11 +2666,7 @@ mod tests {
 
     /// Cria `quantas` chaves string sob `prefix` — `MSET` sobrescreve o
     /// que tiver sobrado de uma execução anterior — e devolve os nomes.
-    async fn seed_keys(
-        conn: &mut MultiplexedConnection,
-        prefix: &str,
-        quantas: usize,
-    ) -> Vec<String> {
+    async fn seed_keys(conn: &mut Conn, prefix: &str, quantas: usize) -> Vec<String> {
         let keys: Vec<String> = (0..quantas).map(|n| format!("{prefix}{n}")).collect();
         let mut mset = redis::cmd("MSET");
         for key in &keys {
@@ -2680,7 +2676,7 @@ mod tests {
         keys
     }
 
-    async fn exists(conn: &mut MultiplexedConnection, keys: &[String]) -> u64 {
+    async fn exists(conn: &mut Conn, keys: &[String]) -> u64 {
         redis::cmd("EXISTS")
             .arg(keys)
             .query_async(conn)
@@ -2688,7 +2684,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn drop_keys(conn: &mut MultiplexedConnection, keys: &[String]) {
+    async fn drop_keys(conn: &mut Conn, keys: &[String]) {
         let _: () = redis::cmd("DEL").arg(keys).query_async(conn).await.unwrap();
     }
 
@@ -3128,7 +3124,7 @@ mod tests {
 
     /// Cria um `set` — tipo somente leitura, que a volta atrás não sabe
     /// recriar — para servir de chave que falha no meio de um lote.
-    async fn seed_set(conn: &mut MultiplexedConnection, key: &str) {
+    async fn seed_set(conn: &mut Conn, key: &str) {
         let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         let _: () = redis::cmd("SADD")
             .arg(key)

@@ -487,7 +487,7 @@ mod tests {
     use super::super::index::Index;
     use super::super::keys::KeyKind;
     use super::*;
-    use redis::aio::MultiplexedConnection;
+    use crate::core::cluster::Conn;
 
     /// Host de teste apontando para o container de `scripts/test-redis.sh`.
     /// O banco é parâmetro porque alguns testes precisam de um banco só
@@ -513,7 +513,7 @@ mod tests {
         (dir, index)
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }

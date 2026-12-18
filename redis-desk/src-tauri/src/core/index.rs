@@ -617,7 +617,7 @@ mod tests {
     use super::super::config::{Env, Host};
     use super::super::conn::Pool;
     use super::*;
-    use redis::aio::MultiplexedConnection;
+    use crate::core::cluster::Conn;
     use rusqlite::params;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -642,7 +642,7 @@ mod tests {
         (dir, index)
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }

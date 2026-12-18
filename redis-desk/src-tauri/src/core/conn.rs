@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use redis::aio::MultiplexedConnection;
+use redis::cluster::ClusterClientBuilder;
 use redis::{AsyncConnectionConfig, Client};
 
+use super::cluster::{Conn, cluster_enabled, parse_cluster_slots};
 use super::config::Host;
 use super::log::{LogEntry, LogKind, LogRing, now_ms};
 
@@ -33,6 +35,12 @@ pub enum ConnError {
          edite o host e troque o banco para 0"
     )]
     ClusterSingleDb { host: String },
+
+    #[error(
+        "o host \"{host}\" é cluster e não foi possível ver os nós: {detail}. \
+         O app não opera um cluster vendo só parte dele."
+    )]
+    ClusterTopology { host: String, detail: String },
 
     #[error("erro de protocolo do Redis: {0}")]
     Protocol(String),
@@ -66,7 +74,7 @@ pub type Result<T> = std::result::Result<T, ConnError>;
 /// de 0 a 15 e várias tasks recebem `db` como parâmetro explícito, então
 /// isso não é hipotético.
 pub struct Pool {
-    connections: Mutex<HashMap<(String, u8), MultiplexedConnection>>,
+    connections: Mutex<HashMap<(String, u8), Conn>>,
     connection_timeout: Duration,
     response_timeout: Duration,
     /// Anel onde `connect`/`drop_host` registram o que acontece com o
@@ -137,16 +145,12 @@ impl Pool {
         self
     }
 
-    /// Devolve a conexão multiplexada do (host, banco), abrindo-a (e
-    /// cacheando) se ainda não existir uma. O `SELECT` desse banco acontece
-    /// uma vez, embutido na URL de conexão (ver `build_url`), no momento em
-    /// que a conexão é criada — não a cada operação.
-    pub async fn get(
-        &self,
-        host: &Host,
-        db: u8,
-        password: Option<&str>,
-    ) -> Result<MultiplexedConnection> {
+    /// Devolve a conexão do (host, banco), abrindo-a (e cacheando) se ainda
+    /// não existir uma. O `SELECT` desse banco acontece uma vez, embutido na
+    /// URL de conexão (ver `build_url`), no momento em que a conexão é
+    /// criada — não a cada operação. É na abertura que se decide se o host
+    /// é cluster (ver `connect`); a `Conn` cacheada carrega essa decisão.
+    pub async fn get(&self, host: &Host, db: u8, password: Option<&str>) -> Result<Conn> {
         let key = (host.id.clone(), db);
         if let Some(conn) = self.connections.lock().unwrap().get(&key) {
             return Ok(conn.clone());
@@ -198,7 +202,98 @@ impl Pool {
         }
     }
 
-    async fn connect(
+    /// Se o host é cluster e quantos shards tem (1 no modo simples), a
+    /// partir da conexão do banco padrão do host.
+    pub async fn topology(&self, host: &Host, pw: Option<&str>) -> Result<(bool, u32)> {
+        let conn = self.get(host, host.db, pw).await?;
+        Ok((conn.is_cluster(), conn.shards()))
+    }
+
+    /// Abre a conexão simples como sempre e pergunta `INFO cluster`. Só com
+    /// `cluster_enabled:1` troca para o cliente de cluster; qualquer outra
+    /// resposta (seção vazia do serverless, `cluster_enabled:0`, comando
+    /// recusado) fica no modo simples, exatamente como antes.
+    async fn connect(&self, host: &Host, db: u8, password: Option<&str>) -> Result<Conn> {
+        let start = Instant::now();
+        let mut single = self.connect_single(host, db, password).await?;
+
+        let mut info_cmd = redis::cmd("INFO");
+        info_cmd.arg("cluster");
+        let info: String = match info_cmd.query_async(&mut single).await {
+            Ok(info) => info,
+            // Socket que morre aqui é falha de conexão, não "não é cluster".
+            Err(err) if err.is_io_error() => {
+                let classified = classify(host, err);
+                self.log_connect(host, db, None, Some(classified.to_string()));
+                return Err(classified);
+            }
+            // Comando recusado (ACL, servidor gerenciado): na dúvida, simples.
+            Err(_) => String::new(),
+        };
+
+        if !cluster_enabled(&info) {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            self.log_connect(host, db, Some(elapsed_ms), None);
+            return Ok(Conn::Single(single));
+        }
+
+        match self.connect_cluster(host, db, password, &mut single).await {
+            Ok(conn) => {
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                let detail = format!("cluster · {} shards", conn.shards());
+                self.log_connect(host, db, Some(elapsed_ms), Some(detail));
+                Ok(conn)
+            }
+            Err(detail) => {
+                // Nunca cair para o modo simples: ver só um shard e chamar
+                // isso de banco é o erro silencioso que o modo cluster evita.
+                let err = ConnError::ClusterTopology {
+                    host: host.name.clone(),
+                    detail,
+                };
+                self.log_connect(host, db, None, Some(err.to_string()));
+                Err(err)
+            }
+        }
+    }
+
+    /// Lê a topologia pela conexão simples (`CLUSTER SLOTS`) e abre o
+    /// cliente de cluster com o endereço cadastrado, as mesmas credenciais,
+    /// o mesmo TLS (vem do esquema da URL) e os mesmos timeouts. O erro é o
+    /// texto que vai dentro de `ConnError::ClusterTopology`, já sem URL nem
+    /// senha (a do driver é classificada antes de virar texto).
+    async fn connect_cluster(
+        &self,
+        host: &Host,
+        db: u8,
+        password: Option<&str>,
+        single: &mut MultiplexedConnection,
+    ) -> std::result::Result<Conn, String> {
+        let slots: redis::Value = redis::cmd("CLUSTER")
+            .arg("SLOTS")
+            .query_async(single)
+            .await
+            .map_err(|err| classify(host, err).to_string())?;
+        let topology = parse_cluster_slots(&slots)?;
+
+        let client = ClusterClientBuilder::new(vec![build_url(host, db, password)])
+            .connection_timeout(self.connection_timeout)
+            .response_timeout(self.response_timeout)
+            .build()
+            .map_err(|err| classify(host, err).to_string())?;
+        let conn = client
+            .get_async_connection()
+            .await
+            .map_err(|err| classify(host, err).to_string())?;
+
+        Ok(Conn::Cluster {
+            conn,
+            topology: Arc::new(topology),
+        })
+    }
+
+    /// A conexão multiplexada de sempre, com o registro de falha no anel.
+    async fn connect_single(
         &self,
         host: &Host,
         db: u8,
@@ -209,7 +304,6 @@ impl Pool {
         }
 
         let url = build_url(host, db, password);
-        let start = Instant::now();
 
         let client = match Client::open(url) {
             Ok(client) => client,
@@ -224,21 +318,14 @@ impl Pool {
             .set_connection_timeout(Some(self.connection_timeout))
             .set_response_timeout(Some(self.response_timeout));
 
-        match client
+        client
             .get_multiplexed_async_connection_with_config(&config)
             .await
-        {
-            Ok(conn) => {
-                let elapsed_ms = start.elapsed().as_millis() as u64;
-                self.log_connect(host, db, Some(elapsed_ms), None);
-                Ok(conn)
-            }
-            Err(err) => {
+            .map_err(|err| {
                 let classified = classify(host, err);
                 self.log_connect(host, db, None, Some(classified.to_string()));
-                Err(classified)
-            }
-        }
+                classified
+            })
     }
 
     /// Registra uma tentativa de abrir o socket de `(host, db)` no anel de
@@ -283,7 +370,7 @@ impl Pool {
         operation: F,
     ) -> Result<T>
     where
-        F: Fn(MultiplexedConnection) -> Fut,
+        F: Fn(Conn) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, redis::RedisError>>,
     {
         let conn = self.get(host, db, password).await?;
@@ -325,7 +412,7 @@ impl Pool {
         operation: F,
     ) -> Result<T>
     where
-        F: FnOnce(MultiplexedConnection) -> Fut,
+        F: FnOnce(Conn) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, redis::RedisError>>,
     {
         let conn = self.get(host, db, password).await?;

@@ -3,7 +3,7 @@
 //! `KEYS`: a enumeração do banco é sempre via `SCAN` em lotes, para não
 //! travar um Redis com muitas chaves numa única chamada.
 
-use redis::aio::MultiplexedConnection;
+use super::cluster::Conn;
 
 use super::config::Host;
 use super::conn::{ConnError, Pool};
@@ -828,7 +828,7 @@ pub async fn scan_trie(
 /// Um `SCAN` da árvore. Função à parte para o comando viver tanto quanto o
 /// futuro que o envia.
 async fn pedir_scan(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     cursor: u64,
     count: usize,
 ) -> redis::RedisResult<(u64, Vec<String>)> {
@@ -990,7 +990,7 @@ pub async fn scan_all(
 /// acontece uma vez, embutida na URL de conexão, não aqui): percorre o
 /// cursor do `SCAN` até voltar a `0` e depois busca os metadados de cada
 /// chave encontrada em lotes.
-async fn scan_once(conn: &mut MultiplexedConnection) -> redis::RedisResult<Vec<KeyMeta>> {
+async fn scan_once(conn: &mut Conn) -> redis::RedisResult<Vec<KeyMeta>> {
     let mut names: Vec<String> = Vec::new();
     let mut cursor: u64 = 0;
     loop {

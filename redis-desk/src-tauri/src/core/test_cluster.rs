@@ -2,14 +2,12 @@
 // (`scripts/test-redis.sh cluster-up`, portas 7300–7302). Só existe em teste.
 use redis::aio::MultiplexedConnection;
 
+use super::cluster::key_slot;
 use super::config::{Env, Host};
 
 /// Portas dos três primários do cluster de teste, na ordem em que o
 /// `redis-cli --cluster create` os recebe (e, portanto, na ordem dos slots).
 pub const CLUSTER_PORTS: [u16; 3] = [7300, 7301, 7302];
-
-/// Total de slots de um cluster Redis.
-const SLOTS: u16 = 16384;
 
 /// Host que aponta para o primeiro nó do cluster de teste.
 pub fn cluster_host() -> Host {
@@ -34,37 +32,9 @@ pub async fn raw_node(port: u16) -> MultiplexedConnection {
         .expect("nó do cluster de teste no ar (rode scripts/test-redis.sh cluster-up)")
 }
 
-/// CRC16/XMODEM, o hash que o Redis Cluster usa para os slots.
-fn crc16(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0;
-    for &byte in data {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
-    }
-    crc
-}
-
-/// Slot de uma chave, respeitando a hash tag `{...}`.
+/// Slot de uma chave — o mesmo cálculo que o app usa (`cluster::key_slot`).
 fn slot_of(key: &str) -> u16 {
-    let bytes = key.as_bytes();
-    let hashed = bytes
-        .iter()
-        .position(|&b| b == b'{')
-        .and_then(|open| {
-            let rest = &bytes[open + 1..];
-            rest.iter()
-                .position(|&b| b == b'}')
-                .filter(|&len| len > 0)
-                .map(|len| &rest[..len])
-        })
-        .unwrap_or(bytes);
-    crc16(hashed) % SLOTS
+    key_slot(key.as_bytes())
 }
 
 /// Faixa de slots que o `--cluster create` entrega ao nó da posição `index`

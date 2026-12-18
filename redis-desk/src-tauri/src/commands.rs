@@ -135,6 +135,7 @@ impl CommandError {
             CommandError::Conn(ConnError::Unreachable { .. }) => "unreachable",
             CommandError::Conn(ConnError::Auth { .. }) => "auth",
             CommandError::Conn(ConnError::ClusterSingleDb { .. }) => "cluster_single_db",
+            CommandError::Conn(ConnError::ClusterTopology { .. }) => "cluster_topology",
             CommandError::Conn(ConnError::KeyGone(_)) => "key_gone",
             CommandError::Index(IndexError::TooManyKeys { .. }) => "index_too_big",
             CommandError::Conn(ConnError::NotEditable { .. }) => "not_editable",

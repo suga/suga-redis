@@ -4,7 +4,7 @@
 //! de uma vez nem corrompendo bytes não-UTF-8). A escrita (Task 5) mora
 //! neste mesmo arquivo, reaproveitando `Bytes` e `ValueLimit`.
 
-use redis::aio::MultiplexedConnection;
+use super::cluster::Conn;
 
 use super::config::Host;
 use super::conn::{ConnError, Pool};
@@ -203,7 +203,7 @@ pub async fn read_value(
 /// Busca TTL, tamanho e o conteúdo tipado de `key`, assumindo que ela existe
 /// (checado por quem chama, via `TYPE`, antes deste ponto).
 async fn read_details(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     kind: KeyKind,
     limit: &ValueLimit,
@@ -289,7 +289,7 @@ async fn read_details(
 /// comando falha (ex.: servidor gerenciado antigo sem suporte) — mesmo
 /// comportamento de `core::keys::scan_all`, para que o painel de detalhes
 /// nunca trave por causa de uma métrica auxiliar.
-async fn memory_usage(conn: &mut MultiplexedConnection, key: &str) -> u64 {
+async fn memory_usage(conn: &mut Conn, key: &str) -> u64 {
     let usage: redis::RedisResult<i64> = redis::cmd("MEMORY")
         .arg("USAGE")
         .arg(key)
@@ -332,7 +332,7 @@ fn truncate_text(raw: &str, max_bytes: usize) -> (String, bool) {
 /// do inteiro. Com ele, a tela emenda as páginas até `truncated` virar
 /// falso, e só então a edição é segura.
 async fn read_string(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     offset: usize,
     max_bytes: usize,
@@ -403,7 +403,7 @@ async fn read_string(
 /// `offset` e corta em `max_elements`. Devolve a página e o total real
 /// (`HLEN`), para a UI poder dizer "mostrando N de total".
 async fn read_hash(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<(String, Bytes)>, u64)> {
@@ -451,7 +451,7 @@ async fn read_hash(
 /// Pagina um set via `SSCAN`, pelo mesmo motivo e com a mesma estratégia de
 /// `read_hash`: não existe comando de range por índice para sets.
 async fn read_set(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<Bytes>, u64)> {
@@ -491,7 +491,7 @@ async fn read_set(
 /// isso `offset` aqui é exato (não uma aproximação por varredura, como em
 /// `read_hash`/`read_set`).
 async fn read_list(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<Bytes>, u64)> {
@@ -517,7 +517,7 @@ async fn read_list(
 /// Pagina um sorted set via `ZRANGE ... WITHSCORES`, que também endereça
 /// por índice (rank) diretamente, com o mesmo `offset` exato de `read_list`.
 async fn read_zset(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<(Bytes, f64)>, u64)> {
@@ -547,7 +547,7 @@ async fn read_zset(
 /// primeiras `offset` no lado da aplicação — mesma estratégia de
 /// `read_hash`/`read_set`, adaptada a um comando de range em vez de scan.
 async fn read_stream(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<StreamEntry>, u64)> {
@@ -747,11 +747,7 @@ pub async fn apply_write(
 
 /// Executa o comando Redis de `op`, assumindo que o tipo da chave já foi
 /// validado como editável por quem chama (`apply_write`).
-async fn execute_op(
-    conn: &mut MultiplexedConnection,
-    key: &str,
-    op: &WriteOp,
-) -> redis::RedisResult<()> {
+async fn execute_op(conn: &mut Conn, key: &str, op: &WriteOp) -> redis::RedisResult<()> {
     match op {
         WriteOp::SetString { value } => {
             // `KEEPTTL`: sem essa opção, `SET` apaga o TTL existente da
@@ -843,11 +839,7 @@ async fn execute_op(
 
 /// `PEXPIRE` quando há um TTL novo, `PERSIST` quando `ttl_ms` é `None` — os
 /// dois comandos que, juntos, cobrem toda mudança de TTL que a UI oferece.
-async fn set_ttl(
-    conn: &mut MultiplexedConnection,
-    key: &str,
-    ttl_ms: Option<i64>,
-) -> redis::RedisResult<()> {
+async fn set_ttl(conn: &mut Conn, key: &str, ttl_ms: Option<i64>) -> redis::RedisResult<()> {
     match ttl_ms {
         Some(ms) => {
             redis::cmd("PEXPIRE")
@@ -869,11 +861,7 @@ async fn set_ttl(
 /// acontecem dentro de um `MULTI`/`EXEC` (`Pipeline::atomic`) para que
 /// nenhuma outra escrita concorrente consiga enxergar ou reagir ao estado
 /// intermediário em que o sentinela está visível na lista.
-async fn remove_list_item(
-    conn: &mut MultiplexedConnection,
-    key: &str,
-    index: i64,
-) -> redis::RedisResult<()> {
+async fn remove_list_item(conn: &mut Conn, key: &str, index: i64) -> redis::RedisResult<()> {
     let mut pipe = redis::pipe();
     pipe.atomic();
     pipe.cmd("LSET")
@@ -983,7 +971,7 @@ mod tests {
         }
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }
@@ -1758,7 +1746,7 @@ mod write_tests {
         }
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }
