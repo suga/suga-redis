@@ -202,6 +202,15 @@ impl Pool {
         }
     }
 
+    /// Só para teste: põe uma conexão já montada no mapa.
+    #[cfg(test)]
+    pub(crate) fn inject_for_test(&self, host: &Host, db: u8, conn: Conn) {
+        self.connections
+            .lock()
+            .unwrap()
+            .insert((host.id.clone(), db), conn);
+    }
+
     /// Se o host é cluster e quantos shards tem (1 no modo simples), a
     /// partir da conexão do banco padrão do host.
     pub async fn topology(&self, host: &Host, pw: Option<&str>) -> Result<(bool, u32)> {
@@ -274,7 +283,7 @@ impl Pool {
             .query_async(single)
             .await
             .map_err(|err| classify(host, err).to_string())?;
-        let topology = parse_cluster_slots(&slots)?;
+        let topology = parse_cluster_slots(&slots, &host.addr)?;
 
         let client = ClusterClientBuilder::new(vec![build_url(host, db, password)])
             .connection_timeout(self.connection_timeout)

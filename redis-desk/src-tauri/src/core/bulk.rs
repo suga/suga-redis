@@ -152,78 +152,85 @@ async fn enumerate_com_teto(
             let mut vistas: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut truncated = false;
             let mut cancelled = false;
-            let mut cursor = 0u64;
+            // Um primário por vez (no modo simples, um alvo só). O `cancel` e o
+            // teto valem para a enumeração toda, não por nó.
+            'alvos: for alvo in conn.scan_targets() {
+                let mut cursor = 0u64;
 
-            loop {
-                // Conferido no TOPO, antes da primeira volta do cursor: o
-                // `MATCH` do `SCAN` não encurta o trabalho do servidor (ver
-                // `Modo`), então num banco grande cujo prefixo tem poucas
-                // chaves o teto nunca dispara e o cursor percorre o espaço de
-                // chaves INTEIRO. Quem clicou no prefixo errado precisa
-                // conseguir parar isso, e precisa conseguir parar antes da
-                // primeira ida também — a desistência pode chegar enquanto a
-                // tarefa ainda nem foi escalonada.
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break;
-                }
-
-                let mut comando = redis::cmd("SCAN");
-                comando.arg(cursor).arg("COUNT").arg(SCAN_COUNT);
-                if let Modo::Match(padrao) = &modo {
-                    comando.arg("MATCH").arg(padrao);
-                }
-                let (next, lote): (u64, Vec<String>) = comando.query_async(&mut conn).await?;
-
-                let (candidatos, cortou) = filtra_lote(&modo, lote, &mut vistas, teto);
-                if cortou {
-                    truncated = true;
-                }
-
-                if !candidatos.is_empty() {
-                    // `TYPE` dos candidatos do lote, num pipeline só — não
-                    // uma ida e volta por chave.
-                    let mut pipe = redis::pipe();
-                    pipe.ignore_errors();
-                    for nome in &candidatos {
-                        pipe.cmd("TYPE").arg(nome);
+                loop {
+                    // Conferido no TOPO, antes da primeira volta do cursor: o
+                    // `MATCH` do `SCAN` não encurta o trabalho do servidor (ver
+                    // `Modo`), então num banco grande cujo prefixo tem poucas
+                    // chaves o teto nunca dispara e o cursor percorre o espaço de
+                    // chaves INTEIRO. Quem clicou no prefixo errado precisa
+                    // conseguir parar isso, e precisa conseguir parar antes da
+                    // primeira ida também — a desistência pode chegar enquanto a
+                    // tarefa ainda nem foi escalonada.
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break 'alvos;
                     }
-                    let respostas: Vec<redis::RedisResult<redis::Value>> =
-                        pipe.query_async(&mut conn).await?;
 
-                    for (nome, resposta) in candidatos.into_iter().zip(respostas) {
-                        let tipo = resposta
-                            .as_ref()
-                            .ok()
-                            .and_then(|valor| redis::from_redis_value_ref::<String>(valor).ok())
-                            .unwrap_or_else(|| "none".to_string());
-
-                        if tipo == "none" {
-                            // Sumiu entre o SCAN e o TYPE (expirou ou foi
-                            // apagada por outra conexão nesse meio-tempo) —
-                            // não entra na lista, mesma regra de `scan_all`.
-                            continue;
-                        }
-
-                        let kind = KeyKind::from_type_name(&tipo);
-                        if let Some((_, contagem)) = kinds.iter_mut().find(|(k, _)| *k == kind) {
-                            *contagem += 1;
-                        } else {
-                            kinds.push((kind, 1));
-                        }
-                        keys.push(nome);
+                    let mut comando = redis::cmd("SCAN");
+                    comando.arg(cursor).arg("COUNT").arg(SCAN_COUNT);
+                    if let Modo::Match(padrao) = &modo {
+                        comando.arg("MATCH").arg(padrao);
                     }
-                }
+                    let (next, lote): (u64, Vec<String>) = conn.query_on(&alvo, &comando).await?;
 
-                progress(ScanTick {
-                    scanned: keys.len() as u64,
-                    total_estimate,
-                });
+                    let (candidatos, cortou) = filtra_lote(&modo, lote, &mut vistas, teto);
+                    if cortou {
+                        truncated = true;
+                    }
 
-                if truncated || next == 0 {
-                    break;
+                    if !candidatos.is_empty() {
+                        // `TYPE` dos candidatos do lote, num pipeline só — não
+                        // uma ida e volta por chave.
+                        let mut pipe = redis::pipe();
+                        pipe.ignore_errors();
+                        for nome in &candidatos {
+                            pipe.cmd("TYPE").arg(nome);
+                        }
+                        let respostas = conn.pipe_results_on(&alvo, &pipe).await?;
+
+                        for (nome, resposta) in candidatos.into_iter().zip(respostas) {
+                            let tipo = resposta
+                                .as_ref()
+                                .ok()
+                                .and_then(|valor| redis::from_redis_value_ref::<String>(valor).ok())
+                                .unwrap_or_else(|| "none".to_string());
+
+                            if tipo == "none" {
+                                // Sumiu entre o SCAN e o TYPE (expirou ou foi
+                                // apagada por outra conexão nesse meio-tempo) —
+                                // não entra na lista, mesma regra de `scan_all`.
+                                continue;
+                            }
+
+                            let kind = KeyKind::from_type_name(&tipo);
+                            if let Some((_, contagem)) = kinds.iter_mut().find(|(k, _)| *k == kind)
+                            {
+                                *contagem += 1;
+                            } else {
+                                kinds.push((kind, 1));
+                            }
+                            keys.push(nome);
+                        }
+                    }
+
+                    progress(ScanTick {
+                        scanned: keys.len() as u64,
+                        total_estimate,
+                    });
+
+                    if truncated {
+                        break 'alvos;
+                    }
+                    if next == 0 {
+                        break;
+                    }
+                    cursor = next;
                 }
-                cursor = next;
             }
 
             Ok(Enumeration {
@@ -1163,5 +1170,82 @@ mod tests {
             !enumeration.truncated,
             "parar por desistência não é parar no teto"
         );
+    }
+
+    #[tokio::test]
+    async fn enumerate_and_unlink_cover_every_node_on_cluster() {
+        use crate::core::cluster::key_slot;
+        use crate::core::test_cluster::{
+            CLUSTER_PORTS, cluster_host, key_on_port, raw_node, wipe_prefix,
+        };
+
+        let prefix = "t3bulk:";
+        wipe_prefix(prefix).await;
+        let mut nomes = Vec::new();
+        for port in CLUSTER_PORTS {
+            let nome = format!("{prefix}{}", key_on_port(port, "bulk"));
+            let mut node = raw_node(port).await;
+            let _: () = redis::cmd("SET")
+                .arg(&nome)
+                .arg("v")
+                .query_async(&mut node)
+                .await
+                .unwrap();
+            nomes.push((port, nome));
+        }
+        // Slots diferentes: três nós, e não uma coincidência de hash.
+        assert_eq!(
+            nomes
+                .iter()
+                .map(|(_, n)| key_slot(n.as_bytes()))
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            3
+        );
+
+        let pool = Pool::new();
+        let host = cluster_host();
+        let alvo = Alvo {
+            host: &host,
+            pw: None,
+            db: 0,
+        };
+        let enumeration = enumerate(
+            &pool,
+            alvo,
+            &prefixos(&[prefix]),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(enumeration.keys.len(), 3, "{:?}", enumeration.keys);
+
+        let apagadas = unlink_keys(
+            &pool,
+            Alvo {
+                host: &host,
+                pw: None,
+                db: 0,
+            },
+            &enumeration.keys,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(apagadas.deleted, 3);
+        assert_eq!(apagadas.attempted, 3);
+
+        for (port, nome) in &nomes {
+            let mut node = raw_node(*port).await;
+            let existe: u64 = redis::cmd("EXISTS")
+                .arg(nome)
+                .query_async(&mut node)
+                .await
+                .unwrap();
+            assert_eq!(existe, 0, "{nome} ainda no nó {port}");
+        }
+        wipe_prefix(prefix).await;
     }
 }

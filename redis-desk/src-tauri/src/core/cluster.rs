@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::cluster_async::ClusterConnection;
-use redis::{Cmd, Pipeline, RedisFuture, Value};
+use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
+use redis::{Cmd, FromRedisValue, Pipeline, RedisFuture, RedisResult, Value};
 
 /// Total de slots de um Redis Cluster.
 const SLOTS: u16 = 16384;
@@ -44,6 +45,15 @@ impl Topology {
             .iter()
             .find(|(start, end, _)| (*start..=*end).contains(&slot))
             .map(|(_, _, index)| &self.primaries[*index])
+    }
+
+    /// Cópia com um primário a mais, sem faixa de slots (só para teste:
+    /// simula um nó da topologia que não está alcançável).
+    #[cfg(test)]
+    pub(crate) fn with_extra_primary(&self, addr: NodeAddr) -> Topology {
+        let mut copy = self.clone();
+        copy.primaries.push(addr);
+        copy
     }
 
     /// Número de shards (primários).
@@ -116,7 +126,11 @@ fn u16_of(value: &Value) -> Option<u16> {
 /// é `[início, fim, [ip, porta, id, ...], réplicas...]`. Só o primário
 /// (terceiro elemento) interessa; réplicas são ignoradas. Resposta vazia ou
 /// fora desse formato é erro — um cluster sem slot nenhum não é operável.
-pub fn parse_cluster_slots(value: &Value) -> Result<Topology, String> {
+///
+/// Endereço anunciado vazio ou `?` quer dizer, pelo protocolo, "o mesmo
+/// endereço pelo qual você me perguntou": vira `asked_host`, o host que o app
+/// usou para conectar. Rotear para `""` ou `?` seria inalcançável.
+pub fn parse_cluster_slots(value: &Value, asked_host: &str) -> Result<Topology, String> {
     let Value::Array(entries) = value else {
         return Err("resposta de CLUSTER SLOTS não é uma lista".to_string());
     };
@@ -138,6 +152,11 @@ pub fn parse_cluster_slots(value: &Value) -> Result<Topology, String> {
         let start = u16_of(start).ok_or_else(malformed)?;
         let end = u16_of(end).ok_or_else(malformed)?;
         let host = primary.first().and_then(text_of).ok_or_else(malformed)?;
+        let host = if host.is_empty() || host == "?" {
+            asked_host.to_string()
+        } else {
+            host
+        };
         let port = primary.get(1).and_then(u16_of).ok_or_else(malformed)?;
         if start > end || end >= SLOTS {
             return Err(malformed());
@@ -207,6 +226,84 @@ impl Conn {
             Conn::Single(_) => None,
             Conn::Cluster { topology, .. } => Some(topology),
         }
+    }
+}
+
+/// Para onde vai um comando de varredura. `Default` é o caminho de sempre
+/// (a conexão simples, ou o roteamento do cliente de cluster); `Node` fixa um
+/// primário, porque `SCAN` não tem chave e só enxerga o nó que o recebe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanTarget {
+    Default,
+    Node(NodeAddr),
+}
+
+impl ScanTarget {
+    fn routing(addr: &NodeAddr) -> SingleNodeRoutingInfo {
+        SingleNodeRoutingInfo::ByAddress {
+            host: addr.host.clone(),
+            port: addr.port,
+        }
+    }
+}
+
+impl Conn {
+    /// Os alvos de uma varredura completa: `[Default]` no modo simples; no
+    /// cluster, um por primário, na ordem de `topology.primaries`.
+    pub fn scan_targets(&self) -> Vec<ScanTarget> {
+        match self {
+            Conn::Single(_) => vec![ScanTarget::Default],
+            Conn::Cluster { topology, .. } => topology
+                .primaries
+                .iter()
+                .cloned()
+                .map(ScanTarget::Node)
+                .collect(),
+        }
+    }
+
+    /// Um comando no alvo. `Default` é o `query_async` de sempre; `Node`
+    /// manda só àquele primário (erro se ele não está conectado).
+    pub async fn query_on<T: FromRedisValue>(
+        &mut self,
+        target: &ScanTarget,
+        cmd: &Cmd,
+    ) -> RedisResult<T> {
+        match (target, &mut *self) {
+            (ScanTarget::Node(addr), Conn::Cluster { conn, .. }) => {
+                let routing = RoutingInfo::SingleNode(ScanTarget::routing(addr));
+                let value = conn.route_command(cmd.clone(), routing).await?;
+                Ok(redis::from_redis_value(value.extract_error()?)?)
+            }
+            _ => cmd.query_async(self).await,
+        }
+    }
+
+    /// Um pipeline no alvo; devolve os valores crus (um por comando).
+    pub async fn pipe_on(
+        &mut self,
+        target: &ScanTarget,
+        pipe: &Pipeline,
+    ) -> RedisResult<Vec<Value>> {
+        let count = pipe.len();
+        match (target, &mut *self) {
+            (ScanTarget::Node(addr), Conn::Cluster { conn, .. }) => {
+                conn.route_pipeline(pipe.clone(), 0, count, ScanTarget::routing(addr))
+                    .await
+            }
+            _ => self.req_packed_commands(pipe, 0, count).await,
+        }
+    }
+
+    /// `pipe_on` para pipeline com `ignore_errors`: cada resposta é um
+    /// `Result` próprio, como `query_async::<Vec<RedisResult<Value>>>` dava.
+    pub async fn pipe_results_on(
+        &mut self,
+        target: &ScanTarget,
+        pipe: &Pipeline,
+    ) -> RedisResult<Vec<RedisResult<Value>>> {
+        let values = self.pipe_on(target, pipe).await?;
+        Ok(redis::from_redis_value(Value::Array(values))?)
     }
 }
 
@@ -292,7 +389,7 @@ mod tests {
             slot_entry(0, 5460, 7300),
             slot_entry(10923, 16383, 7302),
         ]);
-        let topology = parse_cluster_slots(&value).unwrap();
+        let topology = parse_cluster_slots(&value, "127.0.0.1").unwrap();
 
         assert_eq!(topology.shards(), 3);
         let ports: Vec<u16> = topology.primaries.iter().map(|n| n.port).collect();
@@ -314,10 +411,32 @@ mod tests {
     }
 
     #[test]
+    fn parse_cluster_slots_replaces_empty_or_unknown_endpoint_with_asked_host() {
+        let anuncia = |endpoint: &str, start: i64, end: i64, port: i64| {
+            Value::Array(vec![
+                Value::Int(start),
+                Value::Int(end),
+                Value::Array(vec![bulk(endpoint), Value::Int(port), bulk("id")]),
+            ])
+        };
+        let value = Value::Array(vec![
+            anuncia("", 0, 5460, 7300),
+            anuncia("?", 5461, 10922, 7301),
+            anuncia("10.0.0.9", 10923, 16383, 7302),
+        ]);
+        let topology = parse_cluster_slots(&value, "redis.exemplo").unwrap();
+        let enderecos: Vec<String> = topology.primaries.iter().map(|n| n.to_string()).collect();
+        assert_eq!(
+            enderecos,
+            ["redis.exemplo:7300", "redis.exemplo:7301", "10.0.0.9:7302"]
+        );
+    }
+
+    #[test]
     fn parse_cluster_slots_rejects_garbage() {
-        assert!(parse_cluster_slots(&Value::Nil).is_err());
-        assert!(parse_cluster_slots(&Value::Array(vec![])).is_err());
-        assert!(parse_cluster_slots(&Value::Array(vec![Value::Int(3)])).is_err());
+        assert!(parse_cluster_slots(&Value::Nil, "h").is_err());
+        assert!(parse_cluster_slots(&Value::Array(vec![]), "h").is_err());
+        assert!(parse_cluster_slots(&Value::Array(vec![Value::Int(3)]), "h").is_err());
     }
 
     #[tokio::test]

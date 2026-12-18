@@ -3,7 +3,7 @@
 //! `KEYS`: a enumeração do banco é sempre via `SCAN` em lotes, para não
 //! travar um Redis com muitas chaves numa única chamada.
 
-use super::cluster::Conn;
+use super::cluster::{Conn, ScanTarget};
 
 use super::config::Host;
 use super::conn::{ConnError, Pool};
@@ -643,52 +643,57 @@ pub async fn expand_branch(
                     std::collections::BTreeMap::new();
                 let mut cortado = false;
                 let mut vistas = 0u64;
-                let mut cursor = 0u64;
 
-                loop {
-                    let (next, lote): (u64, Vec<String>) = redis::cmd("SCAN")
-                        .arg(cursor)
-                        .arg("MATCH")
-                        .arg(&padrao)
-                        .arg("COUNT")
-                        .arg(SCAN_COUNT)
-                        .query_async(&mut conn)
-                        .await?;
+                // Um primário por vez (no modo simples, um alvo só): `SCAN`
+                // não tem chave, então cada nó tem de ser varrido por si.
+                for alvo in conn.scan_targets() {
+                    let mut cursor = 0u64;
+                    loop {
+                        let mut comando = redis::cmd("SCAN");
+                        comando
+                            .arg(cursor)
+                            .arg("MATCH")
+                            .arg(&padrao)
+                            .arg("COUNT")
+                            .arg(SCAN_COUNT);
+                        let (next, lote): (u64, Vec<String>) =
+                            conn.query_on(&alvo, &comando).await?;
 
-                    for chave in lote {
-                        let Some(resto) = chave.strip_prefix(prefix) else {
-                            continue;
-                        };
-                        vistas += 1;
+                        for chave in lote {
+                            let Some(resto) = chave.strip_prefix(prefix) else {
+                                continue;
+                            };
+                            vistas += 1;
 
-                        let (rotulo, terminal) = match resto.split_once(SEPARATOR) {
-                            Some((segmento, _)) => (segmento.to_string(), false),
-                            None => (resto.to_string(), true),
-                        };
+                            let (rotulo, terminal) = match resto.split_once(SEPARATOR) {
+                                Some((segmento, _)) => (segmento.to_string(), false),
+                                None => (resto.to_string(), true),
+                            };
 
-                        // `len` lido antes do empréstimo mutável, para o
-                        // compilador não ver os dois ao mesmo tempo.
-                        let cheio = filhos.len() >= limite;
-                        if let Some(entrada) = filhos.get_mut(&rotulo) {
-                            entrada.0 += 1;
-                            // Dois sob o mesmo nome: virou caminho.
-                            entrada.1 = false;
-                        } else if cheio {
-                            cortado = true;
-                        } else {
-                            filhos.insert(rotulo, (1, terminal));
+                            // `len` lido antes do empréstimo mutável, para o
+                            // compilador não ver os dois ao mesmo tempo.
+                            let cheio = filhos.len() >= limite;
+                            if let Some(entrada) = filhos.get_mut(&rotulo) {
+                                entrada.0 += 1;
+                                // Dois sob o mesmo nome: virou caminho.
+                                entrada.1 = false;
+                            } else if cheio {
+                                cortado = true;
+                            } else {
+                                filhos.insert(rotulo, (1, terminal));
+                            }
                         }
-                    }
 
-                    progress(ScanTick {
-                        scanned: vistas,
-                        total_estimate,
-                    });
+                        progress(ScanTick {
+                            scanned: vistas,
+                            total_estimate,
+                        });
 
-                    if next == 0 {
-                        break;
+                        if next == 0 {
+                            break;
+                        }
+                        cursor = next;
                     }
-                    cursor = next;
                 }
 
                 Ok((filhos, cortado))
@@ -767,54 +772,65 @@ pub async fn scan_trie(
         // pessoa está esperando ver alguma coisa.
         let mut ultimo_retrato: Option<std::time::Instant> = None;
 
-        let mut inicio = std::time::Instant::now();
-        let (mut next, mut lote) = pedir_scan(&mut conn, 0, count).await?;
+        // Um primário por vez (no modo simples, um alvo só), cada um com o
+        // cursor recomeçando de zero. A trie é uma só: o retrato final só
+        // sai depois do último nó.
+        let alvos = conn.scan_targets();
+        let total_alvos = alvos.len();
+        for (indice, alvo) in alvos.iter().enumerate() {
+            let ultimo_alvo = indice + 1 == total_alvos;
+            let mut inicio = std::time::Instant::now();
+            let (mut next, mut lote) = pedir_scan(&mut conn, alvo, 0, count).await?;
 
-        loop {
-            let gasto = inicio.elapsed();
-            rede = rede.min(gasto);
-            count = proximo_count(count, gasto, rede);
+            loop {
+                let gasto = inicio.elapsed();
+                rede = rede.min(gasto);
+                count = proximo_count(count, gasto, rede);
 
-            // O lote que acabou de chegar entra na trie — e vai para a tela —
-            // ENQUANTO o próximo `SCAN` viaja. O `SCAN` não se divide (cada
-            // pedido precisa do cursor do anterior), mas montar a árvore não
-            // precisa esperar a rede, nem a rede esperar a árvore.
-            let chegou = std::mem::take(&mut lote);
-            let ultimo = next == 0;
-            let ultimo_retrato = &mut ultimo_retrato;
-            let inserir_e_mostrar = async move {
-                {
-                    // Um lote por travamento, não uma chave por travamento:
-                    // quem abre um galho no meio da varredura precisa
-                    // conseguir ler a trie entre os lotes.
-                    let mut trie = trie.lock().unwrap();
-                    for chave in &chegou {
-                        trie.inserir(chave);
+                // O lote que acabou de chegar entra na trie — e vai para a tela —
+                // ENQUANTO o próximo `SCAN` viaja. O `SCAN` não se divide (cada
+                // pedido precisa do cursor do anterior), mas montar a árvore não
+                // precisa esperar a rede, nem a rede esperar a árvore.
+                let chegou = std::mem::take(&mut lote);
+                let fim_do_no = next == 0;
+                let ultimo = fim_do_no && ultimo_alvo;
+                let ultimo_retrato = &mut ultimo_retrato;
+                let inserir_e_mostrar = async move {
+                    {
+                        // Um lote por travamento, não uma chave por travamento:
+                        // quem abre um galho no meio da varredura precisa
+                        // conseguir ler a trie entre os lotes.
+                        let mut trie = trie.lock().unwrap();
+                        for chave in &chegou {
+                            trie.inserir(chave);
+                        }
+                        if ultimo {
+                            trie.feita_em = Some(agora_ms());
+                        }
                     }
-                    if ultimo {
-                        trie.feita_em = Some(agora_ms());
+                    let na_hora = ultimo_retrato.is_none_or(|t| t.elapsed() >= INTERVALO_RETRATO);
+                    if na_hora {
+                        snapshot(retrato(trie, vitrine, total_estimate, false));
+                        *ultimo_retrato = Some(std::time::Instant::now());
                     }
-                }
-                let na_hora = ultimo_retrato.is_none_or(|t| t.elapsed() >= INTERVALO_RETRATO);
-                if na_hora {
-                    snapshot(retrato(trie, vitrine, total_estimate, false));
-                    *ultimo_retrato = Some(std::time::Instant::now());
-                }
-            };
+                };
 
-            if ultimo {
-                inserir_e_mostrar.await;
-                break;
+                if fim_do_no {
+                    inserir_e_mostrar.await;
+                    break;
+                }
+
+                inicio = std::time::Instant::now();
+                // `future::join` sonda na ordem: o `SCAN` sai primeiro (o pedido
+                // vai para o socket na primeira sondagem) e o lote anterior entra
+                // na trie enquanto a resposta não chega.
+                let (resposta, ()) = futures_util::future::join(
+                    pedir_scan(&mut conn, alvo, next, count),
+                    inserir_e_mostrar,
+                )
+                .await;
+                (next, lote) = resposta?;
             }
-
-            inicio = std::time::Instant::now();
-            // `future::join` sonda na ordem: o `SCAN` sai primeiro (o pedido
-            // vai para o socket na primeira sondagem) e o lote anterior entra
-            // na trie enquanto a resposta não chega.
-            let (resposta, ()) =
-                futures_util::future::join(pedir_scan(&mut conn, next, count), inserir_e_mostrar)
-                    .await;
-            (next, lote) = resposta?;
         }
 
         // O retrato final é SEMPRE o da varredura nova: é nele que a tela
@@ -829,15 +845,13 @@ pub async fn scan_trie(
 /// futuro que o envia.
 async fn pedir_scan(
     conn: &mut Conn,
+    alvo: &ScanTarget,
     cursor: u64,
     count: usize,
 ) -> redis::RedisResult<(u64, Vec<String>)> {
-    redis::cmd("SCAN")
-        .arg(cursor)
-        .arg("COUNT")
-        .arg(count)
-        .query_async(conn)
-        .await
+    let mut comando = redis::cmd("SCAN");
+    comando.arg(cursor).arg("COUNT").arg(count);
+    conn.query_on(alvo, &comando).await
 }
 
 fn agora_ms() -> i64 {
@@ -917,29 +931,29 @@ pub async fn scan_matching_names(
 
     pool.with_retry(host, db, pw, move |mut conn| async move {
         let mut achados: Vec<String> = Vec::new();
-        let mut cursor = 0u64;
 
-        loop {
-            let (next, lote): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("COUNT")
-                .arg(SCAN_COUNT)
-                .query_async(&mut conn)
-                .await?;
+        for alvo in conn.scan_targets() {
+            let mut cursor = 0u64;
 
-            for chave in lote {
-                if contem_ignorando_caixa(&chave, agulha) {
-                    achados.push(chave);
-                    if achados.len() >= limit {
-                        return Ok(achados);
+            loop {
+                let mut comando = redis::cmd("SCAN");
+                comando.arg(cursor).arg("COUNT").arg(SCAN_COUNT);
+                let (next, lote): (u64, Vec<String>) = conn.query_on(&alvo, &comando).await?;
+
+                for chave in lote {
+                    if contem_ignorando_caixa(&chave, agulha) {
+                        achados.push(chave);
+                        if achados.len() >= limit {
+                            return Ok(achados);
+                        }
                     }
                 }
-            }
 
-            if next == 0 {
-                break;
+                if next == 0 {
+                    break;
+                }
+                cursor = next;
             }
-            cursor = next;
         }
 
         Ok(achados)
@@ -991,74 +1005,76 @@ pub async fn scan_all(
 /// cursor do `SCAN` até voltar a `0` e depois busca os metadados de cada
 /// chave encontrada em lotes.
 async fn scan_once(conn: &mut Conn) -> redis::RedisResult<Vec<KeyMeta>> {
-    let mut names: Vec<String> = Vec::new();
-    let mut cursor: u64 = 0;
-    loop {
-        let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
-            .arg(cursor)
-            .arg("COUNT")
-            .arg(SCAN_COUNT)
-            .query_async(conn)
-            .await?;
+    let mut metas = Vec::new();
+    // Um primário por vez: o `SCAN` só enxerga o nó que o recebe, e os
+    // metadados das chaves dele vão ao mesmo nó. Falha de qualquer nó é erro
+    // da varredura inteira — nunca um resultado parcial dado como completo.
+    for alvo in conn.scan_targets() {
+        let mut names: Vec<String> = Vec::new();
+        let mut cursor: u64 = 0;
+        loop {
+            let mut comando = redis::cmd("SCAN");
+            comando.arg(cursor).arg("COUNT").arg(SCAN_COUNT);
+            let (next_cursor, batch): (u64, Vec<String>) = conn.query_on(&alvo, &comando).await?;
 
-        names.extend(batch);
+            names.extend(batch);
 
-        if next_cursor == 0 {
-            break;
-        }
-        cursor = next_cursor;
-    }
-
-    let mut metas = Vec::with_capacity(names.len());
-    for chunk in names.chunks(METADATA_BATCH) {
-        let mut pipe = redis::pipe();
-        // Com `ignore_errors`, uma `MEMORY USAGE` que falhe (comando
-        // ausente num servidor gerenciado antigo) não derruba o lote
-        // inteiro — só aquela resposta individual vira `Err` abaixo.
-        pipe.ignore_errors();
-        for name in chunk {
-            pipe.cmd("TYPE").arg(name);
-            pipe.cmd("PTTL").arg(name);
-            pipe.cmd("MEMORY").arg("USAGE").arg(name);
+            if next_cursor == 0 {
+                break;
+            }
+            cursor = next_cursor;
         }
 
-        let replies: Vec<redis::RedisResult<redis::Value>> = pipe.query_async(conn).await?;
-
-        for (name, triple) in chunk.iter().zip(replies.chunks(3)) {
-            let type_name = triple[0]
-                .as_ref()
-                .ok()
-                .and_then(|value| redis::from_redis_value_ref::<String>(value).ok())
-                .unwrap_or_else(|| "none".to_string());
-
-            if type_name == "none" {
-                // A chave sumiu entre o SCAN e o TYPE (expirou ou foi
-                // apagada por outra conexão nesse meio-tempo) — não entra
-                // no resultado em vez de aparecer com metadados inválidos.
-                continue;
+        for chunk in names.chunks(METADATA_BATCH) {
+            let mut pipe = redis::pipe();
+            // Com `ignore_errors`, uma `MEMORY USAGE` que falhe (comando
+            // ausente num servidor gerenciado antigo) não derruba o lote
+            // inteiro — só aquela resposta individual vira `Err` abaixo.
+            pipe.ignore_errors();
+            for name in chunk {
+                pipe.cmd("TYPE").arg(name);
+                pipe.cmd("PTTL").arg(name);
+                pipe.cmd("MEMORY").arg("USAGE").arg(name);
             }
 
-            let pttl = triple[1]
-                .as_ref()
-                .ok()
-                .and_then(|value| redis::from_redis_value_ref::<i64>(value).ok())
-                .unwrap_or(-2);
-            let ttl_ms = if pttl >= 0 { Some(pttl) } else { None };
+            let replies = conn.pipe_results_on(&alvo, &pipe).await?;
 
-            let size_bytes = triple[2]
-                .as_ref()
-                .ok()
-                .and_then(|value| redis::from_redis_value_ref::<i64>(value).ok())
-                .filter(|&bytes| bytes >= 0)
-                .map(|bytes| bytes as u64)
-                .unwrap_or(0);
+            for (name, triple) in chunk.iter().zip(replies.chunks(3)) {
+                let type_name = triple[0]
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| redis::from_redis_value_ref::<String>(value).ok())
+                    .unwrap_or_else(|| "none".to_string());
 
-            metas.push(KeyMeta {
-                key: name.clone(),
-                kind: KeyKind::from_type_name(&type_name),
-                ttl_ms,
-                size_bytes,
-            });
+                if type_name == "none" {
+                    // A chave sumiu entre o SCAN e o TYPE (expirou ou foi
+                    // apagada por outra conexão nesse meio-tempo) — não entra
+                    // no resultado em vez de aparecer com metadados inválidos.
+                    continue;
+                }
+
+                let pttl = triple[1]
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| redis::from_redis_value_ref::<i64>(value).ok())
+                    .unwrap_or(-2);
+                let ttl_ms = if pttl >= 0 { Some(pttl) } else { None };
+
+                let size_bytes = triple[2]
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| redis::from_redis_value_ref::<i64>(value).ok())
+                    .filter(|&bytes| bytes >= 0)
+                    .map(|bytes| bytes as u64)
+                    .unwrap_or(0);
+
+                metas.push(KeyMeta {
+                    key: name.clone(),
+                    kind: KeyKind::from_type_name(&type_name),
+                    ttl_ms,
+                    size_bytes,
+                });
+            }
         }
     }
 
@@ -1799,5 +1815,137 @@ mod tests {
         assert!(ativa.is_some(), "o caminho para o filho continua de pé");
         assert_eq!(ativa.unwrap().count, 1, "só a chave de cima saiu");
         assert!(trie.level("sessao:ativa:").is_some());
+    }
+
+    // ---- modo cluster: a varredura passa por todos os primários ----
+
+    use crate::core::cluster::NodeAddr;
+    use crate::core::test_cluster::{
+        CLUSTER_PORTS, cluster_host, key_on_port, raw_node, wipe_prefix,
+    };
+
+    /// Uma chave por nó, todas com o prefixo do teste.
+    async fn semear_um_por_no(prefix: &str) -> Vec<String> {
+        wipe_prefix(prefix).await;
+        let mut nomes = Vec::new();
+        for port in CLUSTER_PORTS {
+            let nome = format!("{prefix}{}", key_on_port(port, "scan"));
+            let mut node = raw_node(port).await;
+            let _: () = redis::cmd("SET")
+                .arg(&nome)
+                .arg("v")
+                .query_async(&mut node)
+                .await
+                .unwrap();
+            nomes.push(nome);
+        }
+        nomes
+    }
+
+    fn alvo_cluster(host: &Host) -> Alvo<'_> {
+        Alvo {
+            host,
+            pw: None,
+            db: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_all_sees_every_node_on_cluster() {
+        let prefix = "t3scanall:";
+        let nomes = semear_um_por_no(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+
+        let achadas = scan_all(&pool, &host, None, 0).await.unwrap();
+        for nome in &nomes {
+            assert!(
+                achadas.iter().any(|m| &m.key == nome),
+                "{nome} ausente da varredura"
+            );
+        }
+        wipe_prefix(prefix).await;
+    }
+
+    #[tokio::test]
+    async fn scan_trie_sees_every_node_on_cluster() {
+        let prefix = "t3trie:";
+        semear_um_por_no(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let trie = std::sync::Mutex::new(KeyTrie::new());
+
+        scan_trie(&pool, &host, None, 0, &trie, None, |_| {})
+            .await
+            .unwrap();
+        let nivel = trie.lock().unwrap().level(prefix).unwrap();
+        assert_eq!(nivel.children.len(), 3, "uma chave por nó: {nivel:?}");
+        wipe_prefix(prefix).await;
+    }
+
+    #[tokio::test]
+    async fn expand_branch_sees_every_node_on_cluster() {
+        let prefix = "t3expand:";
+        let nomes = semear_um_por_no(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        // A árvore só conhece a chave de um nó; é o `expand_branch` quem tem
+        // de trazer os outros dois.
+        let trie = std::sync::Mutex::new(KeyTrie::new());
+        trie.lock().unwrap().inserir(&nomes[0]);
+
+        expand_branch(&pool, alvo_cluster(&host), &trie, prefix, 50, |_| {})
+            .await
+            .unwrap();
+        let nivel = trie.lock().unwrap().level(prefix).unwrap();
+        assert_eq!(nivel.children.len(), 3, "uma chave por nó: {nivel:?}");
+        wipe_prefix(prefix).await;
+    }
+
+    #[tokio::test]
+    async fn scan_matching_names_sees_every_node_on_cluster() {
+        let prefix = "t3names:";
+        let nomes = semear_um_por_no(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+
+        let achados = scan_matching_names(&pool, &host, None, 0, prefix, 50)
+            .await
+            .unwrap();
+        for nome in &nomes {
+            assert!(achados.contains(nome), "{nome} ausente da busca");
+        }
+        wipe_prefix(prefix).await;
+    }
+
+    #[tokio::test]
+    async fn scan_fails_when_a_primary_is_unreachable() {
+        let prefix = "t3unreach:";
+        semear_um_por_no(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+
+        // Conexão de cluster de verdade, mas com um quarto primário que não
+        // existe na topologia do cliente: a varredura tem de falhar, e nunca
+        // devolver as chaves dos três nós que responderam como se fosse tudo.
+        let Conn::Cluster { conn, topology } = pool.get(&host, 0, None).await.unwrap() else {
+            panic!("o cluster de teste tem de ser detectado como cluster");
+        };
+        let falso = NodeAddr {
+            host: "127.0.0.1".to_string(),
+            port: 7999,
+        };
+        pool.inject_for_test(
+            &host,
+            0,
+            Conn::Cluster {
+                conn,
+                topology: std::sync::Arc::new(topology.with_extra_primary(falso)),
+            },
+        );
+
+        let resultado = scan_all(&pool, &host, None, 0).await;
+        assert!(resultado.is_err(), "varredura parcial não é resultado");
+        wipe_prefix(prefix).await;
     }
 }
