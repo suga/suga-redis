@@ -444,6 +444,11 @@ pub fn update_host(state: &AppState, host: Host, password: Option<String>) -> Re
     Ok(())
 }
 
+pub fn reorder_hosts(state: &AppState, ids: Vec<String>) -> Result<()> {
+    state.hosts.lock().unwrap().reorder(&ids)?;
+    Ok(())
+}
+
 pub fn remove_host(state: &AppState, host_id: &str) -> Result<()> {
     state.hosts.lock().unwrap().remove(host_id)?;
     forget_bulk_state(state, host_id);
@@ -1797,6 +1802,11 @@ pub fn cmd_update_host(
     password: Option<String>,
 ) -> Result<()> {
     update_host(&state, host, password)
+}
+
+#[tauri::command]
+pub fn cmd_reorder_hosts(state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<()> {
+    reorder_hosts(&state, ids)
 }
 
 #[tauri::command]
