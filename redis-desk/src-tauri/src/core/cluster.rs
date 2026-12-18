@@ -726,6 +726,72 @@ mod tests {
         }
     }
 
+    /// Usuário sem `INFO` mas com `CLUSTER` (`scripts/test-redis.sh`): o
+    /// `INFO` recusado não pode mandar um cluster de verdade para o modo
+    /// simples; a detecção sonda `CLUSTER SLOTS`.
+    #[tokio::test]
+    async fn cluster_detected_when_info_is_refused_but_cluster_slots_is_allowed() {
+        let pool = Pool::new();
+        let mut host = cluster_host();
+        host.id = "cluster-rs-seminfo".to_string();
+        host.username = Some("seminfo".to_string());
+        let conn = pool.get(&host, 0, Some("seminfo")).await.unwrap();
+        assert!(
+            conn.is_cluster(),
+            "INFO recusado num cluster: sondar CLUSTER SLOTS"
+        );
+        assert_eq!(conn.shards(), 3);
+    }
+
+    /// Usuário sem `INFO` nem `CLUSTER`: o cluster não tem como ser detectado
+    /// e a conexão fica simples. O primeiro `MOVED` vira uma mensagem que diz
+    /// o que houve e o que pedir, não "a topologia mudou".
+    #[tokio::test]
+    async fn moved_on_a_single_connection_is_cluster_undetected() {
+        let pool = Pool::new();
+        let mut host = cluster_host();
+        host.id = "cluster-rs-semnada".to_string();
+        host.username = Some("semnada".to_string());
+        let pw = Some("semnada");
+        let conn = pool.get(&host, 0, pw).await.unwrap();
+        assert!(
+            !conn.is_cluster(),
+            "sem INFO nem CLUSTER não há como detectar"
+        );
+
+        // Chave de outro nó: o 7300 responde MOVED.
+        let key = key_on_port(7302, "semnada");
+        let key_ref = &key;
+        let result: Result<Option<String>, ConnError> = pool
+            .with_retry(&host, 0, pw, |mut conn| async move {
+                redis::cmd("GET").arg(key_ref).query_async(&mut conn).await
+            })
+            .await;
+        match result {
+            Err(err @ ConnError::ClusterUndetected { .. }) => assert_eq!(
+                err.to_string(),
+                "o host \"Cluster de teste\" respondeu como cluster, mas não foi detectado \
+                 como tal (o usuário não pode ler INFO nem CLUSTER). Peça ao administrador \
+                 a permissão de INFO ou CLUSTER."
+            ),
+            other => panic!("esperava ClusterUndetected, veio {other:?}"),
+        }
+
+        let result: Result<(), ConnError> = pool
+            .run_once(&host, 0, pw, &key, |mut conn| async move {
+                redis::cmd("SET")
+                    .arg(key_ref)
+                    .arg("x")
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+        assert!(
+            matches!(result, Err(ConnError::ClusterUndetected { .. })),
+            "{result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn get_and_set_reach_keys_on_every_node() {
         let prefix = "t2getset:";

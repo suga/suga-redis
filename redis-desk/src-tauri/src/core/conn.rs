@@ -75,6 +75,13 @@ pub enum ConnError {
     ClusterNodeUnreachable { host: String, node: String },
 
     #[error(
+        "o host \"{host}\" respondeu como cluster, mas não foi detectado como tal \
+         (o usuário não pode ler INFO nem CLUSTER). Peça ao administrador a \
+         permissão de INFO ou CLUSTER."
+    )]
+    ClusterUndetected { host: String },
+
+    #[error(
         "o app montou um comando com chaves de slots diferentes no cluster — \
          isso é um defeito do Suga-Redis, não do banco."
     )]
@@ -294,8 +301,28 @@ impl Pool {
                 self.log_connect(host, db, None, Some(classified.to_string()));
                 return Err(classified);
             }
-            // Comando recusado (ACL, servidor gerenciado): na dúvida, simples.
-            Err(_) => String::new(),
+            // `INFO` recusado (ACL, servidor gerenciado). Um usuário sem
+            // `INFO` num cluster de verdade não pode cair no modo simples por
+            // isso: sonda `CLUSTER SLOTS`. Topologia válida é cluster; erro ou
+            // resposta estranha, o caminho de sempre. (O serverless devolve
+            // `INFO` vazio, não recusado, e nem chega aqui.)
+            Err(_) => {
+                let probe: redis::RedisResult<redis::Value> = redis::cmd("CLUSTER")
+                    .arg("SLOTS")
+                    .query_async(&mut single)
+                    .await;
+                match probe {
+                    Err(err) if err.is_io_error() => {
+                        let classified = classify(host, err);
+                        self.log_connect(host, db, None, Some(classified.to_string()));
+                        return Err(classified);
+                    }
+                    Ok(slots) if parse_cluster_slots(&slots, &host.addr).is_ok() => {
+                        "cluster_enabled:1".to_string()
+                    }
+                    _ => String::new(),
+                }
+            }
         };
 
         if !cluster_enabled(&info) {
@@ -497,6 +524,7 @@ impl Pool {
         Fut: std::future::Future<Output = std::result::Result<T, redis::RedisError>>,
     {
         let conn = self.get(host, db, password).await?;
+        let cluster = conn.is_cluster();
 
         match operation(conn).await {
             Ok(value) => Ok(value),
@@ -506,9 +534,7 @@ impl Pool {
                 // esta — reenviar com a mesma topologia só repetiria o erro.
                 if is_stale_topology(&err) {
                     self.drop_host(host);
-                    return Err(ConnError::ClusterMoved {
-                        host: host.name.clone(),
-                    });
+                    return Err(stale_topology_error(host, cluster));
                 }
                 match classify(host, err) {
                     ConnError::Unreachable { .. } => {
@@ -665,9 +691,8 @@ impl Pool {
             Err(err) => {
                 if is_stale_topology(&err) {
                     self.drop_host(host);
-                    return Err(ConnError::ClusterMoved {
-                        host: host.name.clone(),
-                    });
+                    // Aqui a conexão é sempre simples (o cluster saiu acima).
+                    return Err(stale_topology_error(host, false));
                 }
                 match classify(host, err) {
                     ConnError::Unreachable { detail, .. } => {
@@ -929,6 +954,22 @@ fn url_encode(value: &str) -> String {
     out
 }
 
+/// `MOVED`/`ASK` recebido. Numa conexão de cluster, a topologia mudou. Numa
+/// conexão simples, o host é um cluster que a detecção não enxergou (usuário
+/// sem `INFO` nem `CLUSTER`): dizer "a topologia mudou" mandaria a pessoa
+/// tentar de novo para sempre.
+fn stale_topology_error(host: &Host, cluster: bool) -> ConnError {
+    if cluster {
+        ConnError::ClusterMoved {
+            host: host.name.clone(),
+        }
+    } else {
+        ConnError::ClusterUndetected {
+            host: host.name.clone(),
+        }
+    }
+}
+
 /// O host cadastrado apontado para um nó do cluster: mesmo nome (para as
 /// mensagens), usuário e TLS, no banco 0 (o único do cluster).
 fn node_host(host: &Host, node: &NodeAddr) -> Host {
@@ -1165,15 +1206,33 @@ mod tests {
             })
             .await;
 
-        // Topologia mudou: erro com nome próprio, sem reenvio.
+        // Conexão simples recebendo `MOVED`: é um cluster que a detecção não
+        // viu (M2 da revisão final) — erro com nome próprio, sem reenvio.
         assert!(
-            matches!(result, Err(ConnError::ClusterMoved { .. })),
+            matches!(result, Err(ConnError::ClusterUndetected { .. })),
             "{result:?}"
         );
         assert!(
             pool.connections.lock().unwrap().is_empty(),
             "a topologia velha tem que ser descartada junto com a conexão"
         );
+
+        // Na conexão de cluster, o mesmo `MOVED` é topologia que mudou.
+        let host = super::super::test_cluster::cluster_host();
+        let result: Result<()> = pool
+            .with_retry(&host, 0, None, |_conn| async {
+                Err(redis::RedisError::from((
+                    redis::ErrorKind::Server(redis::ServerErrorKind::Moved),
+                    "MOVED",
+                    "3999 127.0.0.1:7301".to_string(),
+                )))
+            })
+            .await;
+        assert!(
+            matches!(result, Err(ConnError::ClusterMoved { .. })),
+            "{result:?}"
+        );
+        assert!(pool.connections.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

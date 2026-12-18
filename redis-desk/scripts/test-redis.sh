@@ -91,8 +91,26 @@ cluster_state_ok() {
         | grep -q 'cluster_state:ok'
 }
 
+# Usuários ACL de teste, em cada nó (o ACL não se propaga pelo cluster).
+# Idempotente: roda também quando o cluster já estava no ar.
+#   semcluster: sem o comando CLUSTER ("o cluster existe mas este usuário
+#               não pode perguntar por ele").
+#   seminfo: sem INFO, com CLUSTER (a detecção sonda CLUSTER SLOTS).
+#   semnada: sem INFO nem CLUSTER (cluster que não dá para detectar).
+cluster_acl_users() {
+    for port in "${CLUSTER_PORTS[@]}"; do
+        docker exec "${CLUSTER_CONTAINER}" redis-cli -p "${port}" \
+            ACL SETUSER semcluster reset on '>semcluster' '~*' '&*' '+@all' '-cluster' >/dev/null
+        docker exec "${CLUSTER_CONTAINER}" redis-cli -p "${port}" \
+            ACL SETUSER seminfo reset on '>seminfo' '~*' '&*' '+@all' '-info' >/dev/null
+        docker exec "${CLUSTER_CONTAINER}" redis-cli -p "${port}" \
+            ACL SETUSER semnada reset on '>semnada' '~*' '&*' '+@all' '-info' '-cluster' >/dev/null
+    done
+}
+
 cluster_up() {
     if cluster_running && cluster_state_ok; then
+        cluster_acl_users
         echo "Cluster ${CLUSTER_CONTAINER} já está no ar em 127.0.0.1:${CLUSTER_PORTS[0]}-${CLUSTER_PORTS[2]}."
         return 0
     fi
@@ -139,12 +157,7 @@ cluster_up() {
         sleep 0.2
     done
 
-    # Usuário ACL sem o comando CLUSTER, para exercitar o caso "o cluster
-    # existe mas este usuário não pode perguntar por ele".
-    for port in "${CLUSTER_PORTS[@]}"; do
-        docker exec "${CLUSTER_CONTAINER}" redis-cli -p "${port}" \
-            ACL SETUSER semcluster on '>semcluster' '~*' '+@all' '-cluster' >/dev/null
-    done
+    cluster_acl_users
     echo "Cluster ${CLUSTER_CONTAINER} no ar (cluster_state:ok)."
 }
 

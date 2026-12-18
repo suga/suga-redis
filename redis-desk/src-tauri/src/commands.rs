@@ -140,6 +140,7 @@ impl CommandError {
             CommandError::Conn(ConnError::ClusterNodeUnreachable { .. }) => {
                 "cluster_node_unreachable"
             }
+            CommandError::Conn(ConnError::ClusterUndetected { .. }) => "cluster_undetected",
             CommandError::Conn(ConnError::CrossSlot) => "cross_slot",
             CommandError::Conn(ConnError::KeyGone(_)) => "key_gone",
             CommandError::Index(IndexError::TooManyKeys { .. }) => "index_too_big",
@@ -2665,6 +2666,12 @@ mod tests {
                 "cluster_moved",
             ),
             (ConnError::CrossSlot, "cross_slot"),
+            (
+                ConnError::ClusterUndetected {
+                    host: "C".to_string(),
+                },
+                "cluster_undetected",
+            ),
         ];
         for (err, code) in cases {
             assert_eq!(CommandError::Conn(err).kind(), code);

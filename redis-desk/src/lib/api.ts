@@ -326,6 +326,8 @@ export interface ApiError {
 		| "cluster_node_unreachable"
 		/** A topologia do cluster mudou durante a operação. */
 		| "cluster_moved"
+		/** Cluster que o usuário não deixa detectar (sem INFO nem CLUSTER). */
+		| "cluster_undetected"
 		/** Defeito do app: comando com chaves de slots diferentes. */
 		| "cross_slot"
 		| "protocol"
