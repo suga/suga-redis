@@ -87,8 +87,10 @@ cluster_running() {
 }
 
 cluster_state_ok() {
+    # `grep` sem `-q`: com `pipefail`, o `-q` sai no primeiro acerto e o
+    # `redis-cli` pode morrer de SIGPIPE, o que faz o pipeline "falhar".
     docker exec "${CLUSTER_CONTAINER}" redis-cli -p "${CLUSTER_PORTS[0]}" cluster info 2>/dev/null \
-        | grep -q 'cluster_state:ok'
+        | grep 'cluster_state:ok' >/dev/null
 }
 
 # Usuários ACL de teste, em cada nó (o ACL não se propaga pelo cluster).
@@ -193,7 +195,7 @@ tls_cli() {
 }
 
 tls_cluster_state_ok() {
-    tls_cli "${TLS_CLUSTER_PORTS[0]}" cluster info 2>/dev/null | grep -q 'cluster_state:ok'
+    tls_cli "${TLS_CLUSTER_PORTS[0]}" cluster info 2>/dev/null | grep 'cluster_state:ok' >/dev/null
 }
 
 cluster_tls_up() {
@@ -204,11 +206,19 @@ cluster_tls_up() {
 
     docker rm -f "${TLS_CLUSTER_CONTAINER}" >/dev/null 2>&1 || true
 
-    local certdir
+    local certdir openssl_err
     certdir="$(mktemp -d)"
-    openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+    # Apaga o diretório ao sair da função, por qualquer caminho: `return`
+    # (RETURN) ou `exit` por erro no meio (EXIT). O próprio trap se desarma:
+    # global, ele valeria para as outras funções, onde `certdir` não existe.
+    trap 'rm -rf "${certdir:-}"; trap - RETURN EXIT' RETURN EXIT
+    if ! openssl_err="$(openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
         -keyout "${certdir}/key.pem" -out "${certdir}/cert.pem" \
-        -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
+        -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" 2>&1 >/dev/null)"; then
+        echo "openssl não gerou o certificado de teste:" >&2
+        echo "${openssl_err}" >&2
+        exit 1
+    fi
     # Usuário do redis dentro do container precisa ler a chave.
     chmod 644 "${certdir}/key.pem" "${certdir}/cert.pem"
 
@@ -225,7 +235,6 @@ cluster_tls_up() {
         "${REDIS_IMAGE}" \
         -c "cd /data && ${starts} sleep infinity" >/dev/null
     docker cp "${certdir}" "${TLS_CLUSTER_CONTAINER}:/tls"
-    rm -rf "${certdir}"
     docker start "${TLS_CLUSTER_CONTAINER}" >/dev/null
 
     local nodes=()

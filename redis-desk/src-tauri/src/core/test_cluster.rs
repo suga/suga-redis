@@ -78,10 +78,13 @@ fn slot_of(key: &str) -> u16 {
     key_slot(key.as_bytes())
 }
 
-/// Faixa de slots que o `--cluster create` entrega ao nó da posição `index`
-/// com três primários: 0–5460, 5461–10922 e 10923–16383.
+/// Faixas de slots que o `--cluster create` entrega aos nós, na ordem de
+/// `CLUSTER_PORTS`. O tamanho fica preso ao número de portas: um nó a mais
+/// sem faixa não compila.
+const RANGES: [(u16, u16); CLUSTER_PORTS.len()] = [(0, 5460), (5461, 10922), (10923, 16383)];
+
+/// Faixa de slots do nó da posição `index` em `CLUSTER_PORTS`.
 fn slot_range(index: usize) -> std::ops::RangeInclusive<u16> {
-    const RANGES: [(u16, u16); 3] = [(0, 5460), (5461, 10922), (10923, 16383)];
     let (start, end) = RANGES[index];
     start..=end
 }
@@ -101,8 +104,13 @@ pub fn key_on_port(port: u16, tag: &str) -> String {
 }
 
 /// Apaga as chaves com o prefixo, por `SCAN MATCH` em cada nó. Nunca
-/// `FLUSH*` aqui: limpeza total só no script de teste.
+/// `FLUSH*` aqui: limpeza total só no script de teste. O prefixo é literal:
+/// um curinga de glob nele apagaria chaves de outros testes.
 pub async fn wipe_prefix(prefix: &str) {
+    assert!(
+        !prefix.contains(['*', '?', '[', ']', '\\']),
+        "wipe_prefix recusa curinga de glob no prefixo: {prefix:?}"
+    );
     for port in CLUSTER_PORTS {
         let mut conn = raw_node(port).await;
         let mut cursor: u64 = 0;
@@ -116,11 +124,15 @@ pub async fn wipe_prefix(prefix: &str) {
                 .query_async(&mut conn)
                 .await
                 .expect("SCAN no nó de teste");
-            // Um DEL por chave: um DEL com várias chaves de slots diferentes
-            // dá CROSSSLOT mesmo falando direto com o nó dono.
-            for key in &keys {
-                let _: () = redis::cmd("DEL")
-                    .arg(key)
+            // Um DEL por chave (um DEL com várias chaves de slots diferentes
+            // dá CROSSSLOT mesmo falando direto com o nó dono), num pipeline
+            // não atômico por lote do SCAN: uma ida e volta por lote.
+            if !keys.is_empty() {
+                let mut pipe = redis::pipe();
+                for key in &keys {
+                    pipe.cmd("DEL").arg(key).ignore();
+                }
+                let _: () = pipe
                     .query_async(&mut conn)
                     .await
                     .expect("DEL no nó de teste");
@@ -210,6 +222,13 @@ mod tests {
             let range = slot_range(index);
             assert_eq!(real, vec![(*range.start(), *range.end())], "porta {port}");
         }
+    }
+
+    /// Um prefixo com curinga de glob apagaria chaves de outros testes.
+    #[tokio::test]
+    #[should_panic(expected = "curinga")]
+    async fn wipe_prefix_refuses_glob_characters() {
+        wipe_prefix("zz9?nada:").await;
     }
 
     #[tokio::test]
