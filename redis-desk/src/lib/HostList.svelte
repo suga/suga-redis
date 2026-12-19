@@ -598,7 +598,7 @@
 	.versao {
 		margin: 0.4rem 0 0;
 		font-size: 0.72rem;
-		color: var(--muted);
+		color: var(--text-dim);
 	}
 
 	.idioma {
@@ -606,7 +606,7 @@
 		align-items: center;
 		gap: 0.5rem;
 		font-size: 0.8rem;
-		color: var(--muted);
+		color: var(--text-dim);
 	}
 
 	.idioma select {
@@ -682,7 +682,7 @@
 		padding: 0 0.15rem;
 		border: none;
 		background: transparent;
-		color: var(--muted);
+		color: var(--text-dim);
 		cursor: grab;
 		touch-action: none;
 		opacity: 0.45;
@@ -714,7 +714,7 @@
 	.erro-ordem {
 		margin: 0.5rem 0.8rem 0;
 		font-size: 0.8rem;
-		color: var(--danger, var(--text));
+		color: var(--danger);
 	}
 
 	.abrir {

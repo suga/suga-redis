@@ -135,6 +135,13 @@ impl CommandError {
             CommandError::Conn(ConnError::Unreachable { .. }) => "unreachable",
             CommandError::Conn(ConnError::Auth { .. }) => "auth",
             CommandError::Conn(ConnError::ClusterSingleDb { .. }) => "cluster_single_db",
+            CommandError::Conn(ConnError::ClusterTopology { .. }) => "cluster_topology",
+            CommandError::Conn(ConnError::ClusterMoved { .. }) => "cluster_moved",
+            CommandError::Conn(ConnError::ClusterNodeUnreachable { .. }) => {
+                "cluster_node_unreachable"
+            }
+            CommandError::Conn(ConnError::ClusterUndetected { .. }) => "cluster_undetected",
+            CommandError::Conn(ConnError::CrossSlot) => "cross_slot",
             CommandError::Conn(ConnError::KeyGone(_)) => "key_gone",
             CommandError::Index(IndexError::TooManyKeys { .. }) => "index_too_big",
             CommandError::Conn(ConnError::NotEditable { .. }) => "not_editable",
@@ -523,6 +530,23 @@ pub async fn connect(state: &AppState, host_id: &str) -> Result<u64> {
     }
 }
 
+/// A forma do servidor, como a tela a mostra na faixa do topo.
+#[derive(Debug, Serialize)]
+pub struct TopologyInfo {
+    pub cluster: bool,
+    pub shards: u32,
+}
+
+/// Se o host é cluster e quantos shards tem. Usa a conexão que o `connect`
+/// acabou de abrir (ou a abre), então não custa uma volta a mais. Fica fora
+/// de `registrar` de propósito: é uma leitura do que já se sabe, e uma linha
+/// de log por conexão só faria barulho.
+pub async fn topology(state: &AppState, host_id: &str) -> Result<TopologyInfo> {
+    let (host, pw) = state.host_and_password(host_id)?;
+    let (cluster, shards) = state.pool.topology(&host, pw.as_deref()).await?;
+    Ok(TopologyInfo { cluster, shards })
+}
+
 /// Desconecta de verdade do host: derruba o socket cacheado no `Pool` e
 /// esquece a árvore de prefixos de TODOS os bancos dele.
 ///
@@ -605,7 +629,15 @@ pub async fn scan_tree(
         Ok((host, pw)) => {
             registrar(state, "scan_tree", host_id, Some(&host), Some(db), async {
                 let chave = (host_id.to_string(), db);
-                let vitrine = arvore_para_mostrar(state, &chave);
+                // O número de shards vem de uma conexão de verdade, não de um
+                // palpite (a árvore guardada só vale para ele): o que o pool já
+                // sabe, sem abrir nada — e assim a árvore guardada aparece
+                // mesmo com o Redis fora —, ou, na primeira vez, conectando.
+                let shards = match state.pool.known_shards(&host.id) {
+                    Some(shards) => shards,
+                    None => state.pool.topology(&host, pw.as_deref()).await?.1,
+                };
+                let vitrine = arvore_para_mostrar(state, &chave, shards);
                 let fresca = Arc::new(Mutex::new(KeyTrie::new()));
 
                 if let Some(vitrine) = &vitrine {
@@ -678,7 +710,10 @@ pub async fn scan_tree(
                     // Guardar é conveniência para a PRÓXIMA abertura; uma
                     // falha aqui não pode virar erro de uma varredura que
                     // deu certo e já está na tela.
-                    let _ = state.index.save_tree(host_id, db, &bytes);
+                    // Com os shards de DEPOIS da varredura: ela relê a
+                    // topologia no início, e um shard novo muda a conta.
+                    let shards = state.pool.known_shards(host_id).unwrap_or(shards);
+                    let _ = state.index.save_tree(host_id, db, shards, &bytes);
                 }
                 Ok(())
             })
@@ -697,14 +732,22 @@ pub async fn scan_tree(
 /// TERMINADA que já está em memória ou, na falta dela, a guardada em disco
 /// (que passa a morar em memória a partir daqui). Uma árvore pela metade não
 /// serve — não tem idade, e as contagens dela não são de instante nenhum.
-fn arvore_para_mostrar(state: &AppState, chave: &(String, u8)) -> Option<Arc<Mutex<KeyTrie>>> {
+fn arvore_para_mostrar(
+    state: &AppState,
+    chave: &(String, u8),
+    shards: u32,
+) -> Option<Arc<Mutex<KeyTrie>>> {
     let em_memoria = state.trees.lock().unwrap().get(chave).cloned();
     if let Some(trie) = em_memoria
         && trie.lock().unwrap().feita_em.is_some()
     {
         return Some(trie);
     }
-    let bytes = state.index.load_tree(&chave.0, chave.1).ok().flatten()?;
+    let bytes = state
+        .index
+        .load_tree(&chave.0, chave.1, shards)
+        .ok()
+        .flatten()?;
     let trie = Arc::new(Mutex::new(KeyTrie::importar(&bytes)?));
     state
         .trees
@@ -1003,7 +1046,14 @@ pub async fn scan_status(state: &AppState, host_id: &str, db: u8) -> Result<Opti
         host_id,
         host.as_ref(),
         Some(db),
-        async { Ok(state.index.last_scan(host_id, db)?) },
+        async {
+            // Sem conexão aberta o número de shards não é conhecido (e esta
+            // pergunta não conecta): mostra o que está guardado em disco.
+            Ok(match state.pool.known_shards(host_id) {
+                Some(shards) => state.index.last_scan(host_id, db, shards)?,
+                None => state.index.last_scan_stored(host_id, db)?,
+            })
+        },
     )
     .await
 }
@@ -1820,6 +1870,14 @@ pub async fn cmd_connect(state: tauri::State<'_, AppState>, host_id: String) -> 
 }
 
 #[tauri::command]
+pub async fn cmd_topology(
+    state: tauri::State<'_, AppState>,
+    host_id: String,
+) -> Result<TopologyInfo> {
+    topology(&state, &host_id).await
+}
+
+#[tauri::command]
 pub fn cmd_disconnect(state: tauri::State<'_, AppState>, host_id: String) -> Result<()> {
     disconnect(&state, &host_id)
 }
@@ -2207,6 +2265,57 @@ mod tests {
         }
     }
 
+    fn cluster_spec() -> Host {
+        Host {
+            port: 7300,
+            db: 0,
+            name: "Cluster de teste".to_string(),
+            ..host_spec(Env::Dev)
+        }
+    }
+
+    #[tokio::test]
+    async fn first_scan_tree_of_a_cluster_host_saves_with_its_real_shards() {
+        let (_dir, state) = test_state();
+        let host_id = add_host(&state, cluster_spec(), None).unwrap();
+        // Estado novo: nenhuma conexão ainda, então nada de "shards" conhecido.
+        scan_tree(&state, &host_id, 0, |_| {}).await.unwrap();
+
+        assert!(state.index.load_tree(&host_id, 0, 3).unwrap().is_some());
+        assert!(state.index.load_tree(&host_id, 0, 1).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn scan_status_of_a_cluster_host_before_the_first_connect_shows_the_stored_scan() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host_id = {
+            let state = AppState::open(dir.path()).unwrap();
+            let host_id = add_host(&state, cluster_spec(), None).unwrap();
+            let host = state.host_by_id(&host_id).unwrap();
+            state
+                .index
+                .rescan(&state.pool, &host, None, 0, |_| {})
+                .await
+                .unwrap();
+            host_id
+        };
+        // App reaberto: o pool não conectou a ninguém ainda.
+        let state = AppState::open(dir.path()).unwrap();
+        let status = scan_status(&state, &host_id, 0).await.unwrap();
+        assert!(status.is_some(), "o retrato guardado tinha que aparecer");
+    }
+
+    #[tokio::test]
+    async fn drop_host_forgets_the_known_shards() {
+        let (_dir, state) = test_state();
+        let host_id = add_host(&state, cluster_spec(), None).unwrap();
+        let host = state.host_by_id(&host_id).unwrap();
+        state.pool.get(&host, 0, None).await.unwrap();
+        assert_eq!(state.pool.known_shards(&host_id), Some(3));
+        state.pool.drop_host(&host);
+        assert_eq!(state.pool.known_shards(&host_id), None);
+    }
+
     fn test_state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::TempDir::new().unwrap();
         let state = AppState::open(dir.path()).unwrap();
@@ -2531,6 +2640,50 @@ mod tests {
         // O anel vem do mais recente para o mais antigo: a volta é a [0].
         assert_eq!(tudo[0].kind, LogKind::Connection);
         assert!(tudo[0].detail.as_deref().unwrap_or("").contains("voltou"));
+    }
+
+    #[test]
+    fn a_cluster_topology_change_has_its_own_kind() {
+        let err = CommandError::Conn(ConnError::ClusterMoved {
+            host: "Cluster".to_string(),
+        });
+        assert_eq!(err.kind(), "cluster_moved");
+    }
+
+    #[test]
+    fn every_new_conn_error_has_a_stable_code() {
+        let cases = [
+            (
+                ConnError::ClusterTopology {
+                    host: "C".to_string(),
+                    detail: "x".to_string(),
+                },
+                "cluster_topology",
+            ),
+            (
+                ConnError::ClusterNodeUnreachable {
+                    host: "C".to_string(),
+                    node: "127.0.0.1:7999".to_string(),
+                },
+                "cluster_node_unreachable",
+            ),
+            (
+                ConnError::ClusterMoved {
+                    host: "C".to_string(),
+                },
+                "cluster_moved",
+            ),
+            (ConnError::CrossSlot, "cross_slot"),
+            (
+                ConnError::ClusterUndetected {
+                    host: "C".to_string(),
+                },
+                "cluster_undetected",
+            ),
+        ];
+        for (err, code) in cases {
+            assert_eq!(CommandError::Conn(err).kind(), code);
+        }
     }
 
     #[test]
@@ -3528,6 +3681,46 @@ mod tests {
         });
 
         porta
+    }
+
+    /// Com o número de shards já conhecido, a árvore guardada aparece antes
+    /// de qualquer conexão nova — mesmo com o Redis fora do ar.
+    #[tokio::test]
+    async fn scan_tree_shows_the_stored_tree_with_redis_down() {
+        let (_dir, state) = test_state();
+        let mut conn = raw_conn().await;
+        let chave = "fora_rs_test:arvore:1";
+        set_string(&mut conn, chave, "x").await;
+
+        let (morre, aviso) = tokio::sync::watch::channel(false);
+        let porta = redis_proxy(aviso).await;
+        // Banco padrão 0; a árvore é do 10 (`TEST_DB`): a conexão do banco
+        // padrão não está aberta quando o Redis cai.
+        let spec = Host {
+            db: 0,
+            ..host_spec_on_port(Env::Dev, porta)
+        };
+        let host_id = add_host(&state, spec, None).unwrap();
+        scan_tree(&state, &host_id, TEST_DB, |_| {}).await.unwrap();
+        del(&mut conn, chave).await;
+
+        let host = state.host_by_id(&host_id).unwrap();
+        state.pool.drop_host(&host);
+        state.pool.get(&host, TEST_DB, None).await.unwrap();
+        assert_eq!(state.pool.known_shards(&host_id), Some(1));
+        morre.send(true).unwrap();
+
+        let retratos = std::sync::Mutex::new(Vec::new());
+        let _ = scan_tree(&state, &host_id, TEST_DB, |r| {
+            retratos.lock().unwrap().push(r)
+        })
+        .await;
+        let retratos = retratos.into_inner().unwrap();
+        let primeiro = retratos
+            .first()
+            .expect("nenhum retrato: a árvore guardada não apareceu");
+        assert!(primeiro.cached_at.is_some(), "{primeiro:?}");
+        assert!(primeiro.root.iter().any(|b| b.label == "fora_rs_test"));
     }
 
     #[tokio::test]

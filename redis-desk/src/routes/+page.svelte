@@ -21,6 +21,7 @@
 		listHosts,
 		onApprovalsChanged,
 		pendingApprovals,
+		topology,
 		type ApprovalRequest,
 		type Host,
 	} from "$lib/api";
@@ -40,6 +41,8 @@
 
 	let hosts = $state<Host[]>([]);
 	let aberto = $state<Host | null>(null);
+	/** Forma do servidor do host aberto; `null` até saber (e ao trocar de host). */
+	let topologia = $state<{ cluster: boolean; shards: number } | null>(null);
 	/** Motivo de uma falha de `connect` já sabida para o host aberto — repassado ao `Workspace`. */
 	let falhaConexao = $state<string | null>(null);
 	/**
@@ -132,6 +135,19 @@
 		return () => clearInterval(relogio);
 	});
 
+	/**
+	 * Pergunta a forma do servidor depois de um `connect` bem-sucedido. Se a
+	 * pessoa já trocou de host quando a resposta chega, a resposta é
+	 * descartada; falhar aqui só deixa a faixa sem o rótulo.
+	 */
+	function pedirTopologia(hostId: string) {
+		topology(hostId)
+			.then((forma) => {
+				if (aberto?.id === hostId) topologia = forma;
+			})
+			.catch(() => {});
+	}
+
 	function salvou(hostId: string) {
 		editando = null;
 		carregar().then(() => {
@@ -141,7 +157,7 @@
 </script>
 
 <div class="app">
-	<EnvBand host={aberto} />
+	<EnvBand host={aberto} {topologia} />
 
 	<div class="corpo" style="--largura-hosts: {larguraHosts}px">
 		<aside>
@@ -151,6 +167,8 @@
 				selectedId={aberto?.id ?? null}
 				{falhaExterna}
 				onSelect={(host, motivo) => {
+					topologia = null;
+					if (!motivo) pedirTopologia(host.id);
 					aberto = host;
 					falhaConexao = motivo ?? null;
 					// Sem `motivo`, o `conectar` da coluna de hosts acabou de
@@ -171,6 +189,7 @@
 					// quem está olhando.
 					if (aberto?.id === host.id) {
 						aberto = null;
+						topologia = null;
 						falhaConexao = null;
 						falhaExterna = null;
 					}

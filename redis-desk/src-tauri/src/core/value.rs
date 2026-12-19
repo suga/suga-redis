@@ -4,7 +4,7 @@
 //! de uma vez nem corrompendo bytes não-UTF-8). A escrita (Task 5) mora
 //! neste mesmo arquivo, reaproveitando `Bytes` e `ValueLimit`.
 
-use redis::aio::MultiplexedConnection;
+use super::cluster::Conn;
 
 use super::config::Host;
 use super::conn::{ConnError, Pool};
@@ -203,7 +203,7 @@ pub async fn read_value(
 /// Busca TTL, tamanho e o conteúdo tipado de `key`, assumindo que ela existe
 /// (checado por quem chama, via `TYPE`, antes deste ponto).
 async fn read_details(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     kind: KeyKind,
     limit: &ValueLimit,
@@ -289,7 +289,7 @@ async fn read_details(
 /// comando falha (ex.: servidor gerenciado antigo sem suporte) — mesmo
 /// comportamento de `core::keys::scan_all`, para que o painel de detalhes
 /// nunca trave por causa de uma métrica auxiliar.
-async fn memory_usage(conn: &mut MultiplexedConnection, key: &str) -> u64 {
+async fn memory_usage(conn: &mut Conn, key: &str) -> u64 {
     let usage: redis::RedisResult<i64> = redis::cmd("MEMORY")
         .arg("USAGE")
         .arg(key)
@@ -332,7 +332,7 @@ fn truncate_text(raw: &str, max_bytes: usize) -> (String, bool) {
 /// do inteiro. Com ele, a tela emenda as páginas até `truncated` virar
 /// falso, e só então a edição é segura.
 async fn read_string(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     offset: usize,
     max_bytes: usize,
@@ -403,7 +403,7 @@ async fn read_string(
 /// `offset` e corta em `max_elements`. Devolve a página e o total real
 /// (`HLEN`), para a UI poder dizer "mostrando N de total".
 async fn read_hash(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<(String, Bytes)>, u64)> {
@@ -451,7 +451,7 @@ async fn read_hash(
 /// Pagina um set via `SSCAN`, pelo mesmo motivo e com a mesma estratégia de
 /// `read_hash`: não existe comando de range por índice para sets.
 async fn read_set(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<Bytes>, u64)> {
@@ -491,7 +491,7 @@ async fn read_set(
 /// isso `offset` aqui é exato (não uma aproximação por varredura, como em
 /// `read_hash`/`read_set`).
 async fn read_list(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<Bytes>, u64)> {
@@ -517,7 +517,7 @@ async fn read_list(
 /// Pagina um sorted set via `ZRANGE ... WITHSCORES`, que também endereça
 /// por índice (rank) diretamente, com o mesmo `offset` exato de `read_list`.
 async fn read_zset(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<(Bytes, f64)>, u64)> {
@@ -547,7 +547,7 @@ async fn read_zset(
 /// primeiras `offset` no lado da aplicação — mesma estratégia de
 /// `read_hash`/`read_set`, adaptada a um comando de range em vez de scan.
 async fn read_stream(
-    conn: &mut MultiplexedConnection,
+    conn: &mut Conn,
     key: &str,
     limit: &ValueLimit,
 ) -> redis::RedisResult<(Vec<StreamEntry>, u64)> {
@@ -747,11 +747,7 @@ pub async fn apply_write(
 
 /// Executa o comando Redis de `op`, assumindo que o tipo da chave já foi
 /// validado como editável por quem chama (`apply_write`).
-async fn execute_op(
-    conn: &mut MultiplexedConnection,
-    key: &str,
-    op: &WriteOp,
-) -> redis::RedisResult<()> {
+async fn execute_op(conn: &mut Conn, key: &str, op: &WriteOp) -> redis::RedisResult<()> {
     match op {
         WriteOp::SetString { value } => {
             // `KEEPTTL`: sem essa opção, `SET` apaga o TTL existente da
@@ -843,11 +839,7 @@ async fn execute_op(
 
 /// `PEXPIRE` quando há um TTL novo, `PERSIST` quando `ttl_ms` é `None` — os
 /// dois comandos que, juntos, cobrem toda mudança de TTL que a UI oferece.
-async fn set_ttl(
-    conn: &mut MultiplexedConnection,
-    key: &str,
-    ttl_ms: Option<i64>,
-) -> redis::RedisResult<()> {
+async fn set_ttl(conn: &mut Conn, key: &str, ttl_ms: Option<i64>) -> redis::RedisResult<()> {
     match ttl_ms {
         Some(ms) => {
             redis::cmd("PEXPIRE")
@@ -869,11 +861,7 @@ async fn set_ttl(
 /// acontecem dentro de um `MULTI`/`EXEC` (`Pipeline::atomic`) para que
 /// nenhuma outra escrita concorrente consiga enxergar ou reagir ao estado
 /// intermediário em que o sentinela está visível na lista.
-async fn remove_list_item(
-    conn: &mut MultiplexedConnection,
-    key: &str,
-    index: i64,
-) -> redis::RedisResult<()> {
+async fn remove_list_item(conn: &mut Conn, key: &str, index: i64) -> redis::RedisResult<()> {
     let mut pipe = redis::pipe();
     pipe.atomic();
     pipe.cmd("LSET")
@@ -983,7 +971,7 @@ mod tests {
         }
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }
@@ -1758,7 +1746,7 @@ mod write_tests {
         }
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }
@@ -2178,5 +2166,163 @@ mod write_tests {
             Err(_) => {}
             Ok(()) => panic!("DeletePrefix não deveria ser aceita por apply_write"),
         }
+    }
+
+    /// Spec §10: escrita e prazo em cada um dos três nós, conferidos direto
+    /// no nó dono.
+    #[tokio::test]
+    async fn apply_write_and_set_ttl_reach_every_node() {
+        use crate::core::test_cluster::{
+            CLUSTER_PORTS, cluster_host, key_on_port, raw_node, wipe_prefix,
+        };
+
+        let prefix = "t9escrita:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        for port in CLUSTER_PORTS {
+            let key = format!("{prefix}{}", key_on_port(port, "escrita"));
+            let set = WriteOp::SetString {
+                value: text(&format!("v{port}")),
+            };
+            apply_write(&pool, &host, None, 0, &key, &set)
+                .await
+                .unwrap();
+            let ttl = WriteOp::SetTtl {
+                ttl_ms: Some(600_000),
+            };
+            apply_write(&pool, &host, None, 0, &key, &ttl)
+                .await
+                .unwrap();
+
+            let mut node = raw_node(port).await;
+            let valor: String = redis::cmd("GET")
+                .arg(&key)
+                .query_async(&mut node)
+                .await
+                .unwrap();
+            let pttl: i64 = redis::cmd("PTTL")
+                .arg(&key)
+                .query_async(&mut node)
+                .await
+                .unwrap();
+            assert_eq!(valor, format!("v{port}"), "nó {port}");
+            assert!(pttl > 0 && pttl <= 600_000, "nó {port}: PTTL {pttl}");
+
+            let sem_prazo = WriteOp::SetTtl { ttl_ms: None };
+            apply_write(&pool, &host, None, 0, &key, &sem_prazo)
+                .await
+                .unwrap();
+            let pttl: i64 = redis::cmd("PTTL")
+                .arg(&key)
+                .query_async(&mut node)
+                .await
+                .unwrap();
+            assert_eq!(pttl, -1, "nó {port}: o prazo tinha de sair");
+        }
+        wipe_prefix(prefix).await;
+    }
+
+    #[tokio::test]
+    async fn push_list_item_on_cluster_lands_once_on_the_slot_owner() {
+        use crate::core::test_cluster::{cluster_host, key_on_port, raw_node, wipe_prefix};
+
+        let prefix = "t5push:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let key = format!("{prefix}{}", key_on_port(7301, "push"));
+        let op = WriteOp::PushListItem {
+            value: text("x"),
+            front: false,
+        };
+
+        apply_write(&pool, &host, None, 0, &key, &op).await.unwrap();
+
+        let mut node = raw_node(7301).await;
+        let len: i64 = redis::cmd("LLEN")
+            .arg(&key)
+            .query_async(&mut node)
+            .await
+            .unwrap();
+        wipe_prefix(prefix).await;
+        assert_eq!(len, 1);
+    }
+
+    #[tokio::test]
+    async fn remove_list_item_on_cluster_survives_a_stale_topology() {
+        use crate::core::cluster::{Conn, NodeAddr, parse_cluster_slots};
+        use crate::core::test_cluster::{cluster_host, key_on_port, raw_node, wipe_prefix};
+
+        // O MULTI/EXEC no nó errado volta MOVED em cada comando enfileirado
+        // e EXECABORT no fim; o redis-rs dobra isso num `ExecAbort`. Nada foi
+        // aplicado, então relê a topologia e tenta uma vez no dono certo.
+        let prefix = "t5remove:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let key = format!("{prefix}{}", key_on_port(7302, "remove"));
+        let mut node = raw_node(7302).await;
+        let _: i64 = redis::cmd("RPUSH")
+            .arg(&key)
+            .arg("a")
+            .arg("b")
+            .arg("c")
+            .query_async(&mut node)
+            .await
+            .unwrap();
+
+        let Conn::Cluster { conn, .. } = pool.get(&host, 0, None).await.unwrap() else {
+            panic!("o cluster de teste tem de ser detectado como cluster");
+        };
+        let forged = redis::Value::Array(vec![redis::Value::Array(vec![
+            redis::Value::Int(0),
+            redis::Value::Int(16383),
+            redis::Value::Array(vec![
+                redis::Value::BulkString(b"127.0.0.1".to_vec()),
+                redis::Value::Int(7300),
+                redis::Value::BulkString(b"id".to_vec()),
+            ]),
+        ])]);
+        let forged = parse_cluster_slots(&forged, "127.0.0.1").unwrap();
+        pool.inject_for_test(
+            &host,
+            0,
+            Conn::Cluster {
+                conn,
+                topology: std::sync::Arc::new(forged),
+            },
+        );
+
+        let result = apply_write(
+            &pool,
+            &host,
+            None,
+            0,
+            &key,
+            &WriteOp::RemoveListItem { index: 1 },
+        )
+        .await;
+
+        let items: Vec<String> = redis::cmd("LRANGE")
+            .arg(&key)
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut node)
+            .await
+            .unwrap();
+        wipe_prefix(prefix).await;
+        result.unwrap();
+        assert_eq!(items, vec!["a", "c"], "removido uma vez, só o item certo");
+        let cached = pool.get(&host, 0, None).await.unwrap();
+        let owner = cached.topology().unwrap().owner_of(key.as_bytes()).cloned();
+        assert_eq!(
+            owner,
+            Some(NodeAddr {
+                host: "127.0.0.1".to_string(),
+                port: 7302
+            }),
+            "a topologia guardada tem de ser relida"
+        );
     }
 }

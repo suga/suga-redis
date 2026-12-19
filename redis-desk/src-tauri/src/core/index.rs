@@ -160,12 +160,14 @@ CREATE TABLE IF NOT EXISTS scan_report (
     keys INTEGER NOT NULL,
     finished_at INTEGER NOT NULL,
     duration_ms INTEGER NOT NULL,
+    shards INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (host_id, db)
 );
 CREATE TABLE IF NOT EXISTS tree_cache (
     host_id TEXT NOT NULL,
     db INTEGER NOT NULL,
     data BLOB NOT NULL,
+    shards INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (host_id, db)
 );
 ";
@@ -182,6 +184,24 @@ pub struct Index {
     conn: Mutex<Connection>,
 }
 
+/// Migração: `ALTER TABLE … ADD COLUMN shards`, só se a coluna ainda não
+/// existe (o SQLite não tem `ADD COLUMN IF NOT EXISTS`).
+fn add_shards_column(conn: &Connection, table: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let has_column = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == "shards");
+    drop(stmt);
+    if !has_column {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN shards INTEGER NOT NULL DEFAULT 1"
+        ))?;
+    }
+    Ok(())
+}
+
 impl Index {
     /// Abre (ou cria) o índice em `db_path` — o MESMO arquivo do histórico
     /// (Task 6), numa conexão própria (ver o comentário de
@@ -189,6 +209,11 @@ impl Index {
     pub fn open(db_path: &Path) -> Result<Index> {
         let conn = super::sqlite::open_shared(db_path)?;
         conn.execute_batch(SCHEMA)?;
+        // Arquivos criados antes do modo cluster não têm `shards`: a linha
+        // antiga vale como "1 shard", que é o que ela era.
+        for table in ["scan_report", "tree_cache"] {
+            add_shards_column(&conn, table)?;
+        }
 
         Ok(Index {
             conn: Mutex::new(conn),
@@ -234,6 +259,9 @@ impl Index {
             });
         }
         let metas = scan_all(pool, host, pw, db).await?;
+        // Quantos shards o host tem AGORA: o retrato guarda isso, e vale só
+        // para quem o vê com o mesmo número.
+        let shards = pool.topology(host, pw).await?.1;
         let total = metas.len() as u64;
         progress(ScanProgress {
             scanned: 0,
@@ -305,18 +333,20 @@ impl Index {
                 }
             }
             tx.execute(
-                "INSERT INTO scan_report (host_id, db, keys, finished_at, duration_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                "INSERT INTO scan_report (host_id, db, keys, finished_at, duration_ms, shards) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                  ON CONFLICT(host_id, db) DO UPDATE SET \
                      keys = excluded.keys, \
                      finished_at = excluded.finished_at, \
-                     duration_ms = excluded.duration_ms",
+                     duration_ms = excluded.duration_ms, \
+                     shards = excluded.shards",
                 params![
                     host.id,
                     db as i64,
                     keys as i64,
                     finished_at,
-                    duration_ms as i64
+                    duration_ms as i64,
+                    shards as i64
                 ],
             )?;
             tx.commit()?;
@@ -332,24 +362,28 @@ impl Index {
     }
 
     /// Guarda a árvore de prefixos de (host_id, db), já em bytes (ver
-    /// `KeyTrie::exportar`), trocando a anterior.
-    pub fn save_tree(&self, host_id: &str, db: u8, data: &[u8]) -> Result<()> {
+    /// `KeyTrie::exportar`), trocando a anterior. `shards` é quantos
+    /// primários o host tinha quando a árvore foi montada.
+    pub fn save_tree(&self, host_id: &str, db: u8, shards: u32, data: &[u8]) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO tree_cache (host_id, db, data) VALUES (?1, ?2, ?3) \
-             ON CONFLICT(host_id, db) DO UPDATE SET data = excluded.data",
-            params![host_id, db as i64, data],
+            "INSERT INTO tree_cache (host_id, db, data, shards) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(host_id, db) DO UPDATE SET \
+                 data = excluded.data, shards = excluded.shards",
+            params![host_id, db as i64, data, shards as i64],
         )?;
         Ok(())
     }
 
-    /// A árvore guardada de (host_id, db), se houver.
-    pub fn load_tree(&self, host_id: &str, db: u8) -> Result<Option<Vec<u8>>> {
+    /// A árvore guardada de (host_id, db), se houver E se foi montada com o
+    /// mesmo número de shards de `shards` (o do host agora): árvore de quando
+    /// o host era simples não vale para o cluster, e vice-versa.
+    pub fn load_tree(&self, host_id: &str, db: u8, shards: u32) -> Result<Option<Vec<u8>>> {
         let conn = self.conn.lock().unwrap();
         let data = conn
             .query_row(
-                "SELECT data FROM tree_cache WHERE host_id = ?1 AND db = ?2",
-                params![host_id, db as i64],
+                "SELECT data FROM tree_cache WHERE host_id = ?1 AND db = ?2 AND shards = ?3",
+                params![host_id, db as i64, shards as i64],
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?;
@@ -357,8 +391,32 @@ impl Index {
     }
 
     /// O relatório da última `rescan` bem-sucedida para (host_id, db), ou
-    /// `None` se nenhuma varredura ainda rodou para esse par.
-    pub fn last_scan(&self, host_id: &str, db: u8) -> Result<Option<ScanReport>> {
+    /// `None` se nenhuma varredura ainda rodou para esse par — ou se a que
+    /// rodou foi com outro número de shards que `shards`.
+    pub fn last_scan(&self, host_id: &str, db: u8, shards: u32) -> Result<Option<ScanReport>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT keys, finished_at, duration_ms FROM scan_report \
+             WHERE host_id = ?1 AND db = ?2 AND shards = ?3",
+        )?;
+        let report = stmt
+            .query_row(params![host_id, db as i64, shards as i64], |row| {
+                Ok(ScanReport {
+                    host_id: host_id.to_string(),
+                    db,
+                    keys: row.get::<_, i64>(0)? as u64,
+                    finished_at: row.get(1)?,
+                    duration_ms: row.get::<_, i64>(2)? as u64,
+                })
+            })
+            .optional()?;
+        Ok(report)
+    }
+
+    /// Como `last_scan`, mas qualquer que seja o número de shards guardado:
+    /// para mostrar o que há em disco quando ainda não se sabe o do host
+    /// (nenhuma conexão aberta). Quem usa o índice de verdade usa `last_scan`.
+    pub fn last_scan_stored(&self, host_id: &str, db: u8) -> Result<Option<ScanReport>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT keys, finished_at, duration_ms FROM scan_report \
@@ -617,7 +675,7 @@ mod tests {
     use super::super::config::{Env, Host};
     use super::super::conn::Pool;
     use super::*;
-    use redis::aio::MultiplexedConnection;
+    use crate::core::cluster::Conn;
     use rusqlite::params;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -642,7 +700,7 @@ mod tests {
         (dir, index)
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }
@@ -947,7 +1005,7 @@ mod tests {
         let (_dir, index) = open_index();
 
         assert!(
-            index.last_scan(&host.id, host.db).unwrap().is_none(),
+            index.last_scan(&host.id, host.db, 1).unwrap().is_none(),
             "sem varredura ainda, não pode haver relatório"
         );
 
@@ -972,7 +1030,7 @@ mod tests {
         );
 
         let stored = index
-            .last_scan(&host.id, host.db)
+            .last_scan(&host.id, host.db, 1)
             .unwrap()
             .expect("relatório ausente após rescan");
         assert_eq!(
@@ -984,6 +1042,65 @@ mod tests {
 
         assert!(fetch_row(&index, &host.id, host.db, key1).is_some());
         assert!(fetch_row(&index, &host.id, host.db, key2).is_some());
+    }
+
+    #[tokio::test]
+    async fn index_scanned_as_single_is_stale_once_cluster() {
+        use crate::core::test_cluster::cluster_host;
+
+        let (_dir, index) = open_index();
+        let host = cluster_host();
+
+        // Um retrato gravado quando o host era visto como simples (1 shard)...
+        index.save_tree(&host.id, 0, 1, b"arvore").unwrap();
+        {
+            let conn = index.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO scan_report (host_id, db, keys, finished_at, duration_ms, shards) \
+                 VALUES (?1, 0, 7, 1, 1, 1)",
+                params![host.id],
+            )
+            .unwrap();
+        }
+        assert!(index.last_scan(&host.id, 0, 1).unwrap().is_some());
+        assert!(index.load_tree(&host.id, 0, 1).unwrap().is_some());
+
+        // ...não vale para o mesmo host visto como cluster de 3 shards.
+        assert!(index.last_scan(&host.id, 0, 3).unwrap().is_none());
+        assert!(index.load_tree(&host.id, 0, 3).unwrap().is_none());
+
+        // E uma varredura de verdade no cluster grava com os 3 shards.
+        let pool = Pool::new();
+        index.rescan(&pool, &host, None, 0, |_| {}).await.unwrap();
+        assert!(index.last_scan(&host.id, 0, 3).unwrap().is_some());
+        assert!(index.last_scan(&host.id, 0, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn old_index_files_get_the_shards_column() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("suga-redis.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE scan_report (host_id TEXT NOT NULL, db INTEGER NOT NULL, \
+                    keys INTEGER NOT NULL, finished_at INTEGER NOT NULL, \
+                    duration_ms INTEGER NOT NULL, PRIMARY KEY (host_id, db));
+                 CREATE TABLE tree_cache (host_id TEXT NOT NULL, db INTEGER NOT NULL, \
+                    data BLOB NOT NULL, PRIMARY KEY (host_id, db));
+                 INSERT INTO scan_report VALUES ('h', 0, 5, 10, 1);
+                 INSERT INTO tree_cache VALUES ('h', 0, x'01');",
+            )
+            .unwrap();
+        }
+        let index = Index::open(&path).unwrap();
+        // Linha antiga = shards 1: vale como simples, não como cluster.
+        assert!(index.last_scan("h", 0, 1).unwrap().is_some());
+        assert!(index.load_tree("h", 0, 1).unwrap().is_some());
+        assert!(index.last_scan("h", 0, 3).unwrap().is_none());
+        // Reabrir não tenta a migração de novo.
+        drop(index);
+        Index::open(&path).unwrap();
     }
 
     #[tokio::test]

@@ -56,6 +56,7 @@ use std::time::Instant;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
+use super::cluster::pipe_by_owner;
 use super::config::Host;
 use super::conn::{ConnError, Pool};
 use super::index::{Index, Result, kind_from_label, now_unix_ms};
@@ -147,7 +148,8 @@ pub async fn search(
 ) -> Result<SearchOutcome> {
     let started = Instant::now();
 
-    let index_age_secs = match index.last_scan(&host.id, db)? {
+    let shards = pool.topology(host, pw).await?.1;
+    let index_age_secs = match index.last_scan(&host.id, db, shards)? {
         Some(report) => ((now_unix_ms() - report.finished_at) / 1000).max(0),
         None => NEVER_SCANNED,
     };
@@ -446,16 +448,17 @@ async fn metadata_many(
     db: u8,
     keys: &[String],
 ) -> std::result::Result<Vec<Option<(KeyKind, Option<i64>)>>, ConnError> {
+    // Cluster: cada chave vai ao primário dono do slot, e o resultado volta
+    // na ordem de `keys`. No modo simples é um pipeline só, como sempre foi.
     let respostas: Vec<redis::Value> = pool
         .with_retry(host, db, pw, |mut conn| {
             let keys = keys.to_vec();
             async move {
-                let mut pipe = redis::pipe();
-                for key in &keys {
+                pipe_by_owner(&mut conn, &keys, |pipe, key| {
                     pipe.cmd("TYPE").arg(key);
                     pipe.cmd("PTTL").arg(key);
-                }
-                pipe.query_async(&mut conn).await
+                })
+                .await
             }
         })
         .await?;
@@ -487,7 +490,7 @@ mod tests {
     use super::super::index::Index;
     use super::super::keys::KeyKind;
     use super::*;
-    use redis::aio::MultiplexedConnection;
+    use crate::core::cluster::Conn;
 
     /// Host de teste apontando para o container de `scripts/test-redis.sh`.
     /// O banco é parâmetro porque alguns testes precisam de um banco só
@@ -513,7 +516,7 @@ mod tests {
         (dir, index)
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }
@@ -535,6 +538,53 @@ mod tests {
                     outcome.hits.iter().map(|h| &h.key).collect::<Vec<_>>()
                 )
             })
+    }
+
+    #[tokio::test]
+    async fn search_by_value_finds_keys_on_every_node_on_cluster() {
+        use crate::core::test_cluster::{CLUSTER_PORTS, cluster_host, key_on_port, wipe_prefix};
+
+        let prefix = "t4search:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let mut conn = pool.get(&host, 0, None).await.unwrap();
+        let needle = "alvo-cluster-91c2";
+        let keys: Vec<String> = CLUSTER_PORTS
+            .iter()
+            .map(|port| format!("{prefix}{}", key_on_port(*port, "busca")))
+            .collect();
+        for key in &keys {
+            let _: () = redis::cmd("SET")
+                .arg(key)
+                .arg(format!("conteudo {needle}"))
+                .arg("PX")
+                .arg(600_000)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        let (_dir, index) = open_index();
+        index.rescan(&pool, &host, None, 0, |_| {}).await.unwrap();
+        let outcome = search(&index, &pool, &host, None, 0, needle, 50)
+            .await
+            .unwrap();
+        wipe_prefix(prefix).await;
+
+        assert_eq!(
+            outcome.hits.len(),
+            3,
+            "um acerto por nó: {:?}",
+            outcome.hits
+        );
+        for key in &keys {
+            let hit = hit_for(&outcome, key);
+            assert_eq!(hit.kind, KeyKind::String);
+            let ttl = hit.ttl_ms.expect("prazo vem do servidor");
+            assert!(ttl > 0 && ttl <= 600_000, "ttl {ttl}");
+        }
+        assert_eq!(outcome.stale_keys_removed, 0);
     }
 
     #[tokio::test]

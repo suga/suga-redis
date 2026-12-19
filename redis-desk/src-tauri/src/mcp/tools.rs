@@ -151,6 +151,11 @@ pub struct DatabaseInfo {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DatabasesResult {
     pub databases: Vec<DatabaseInfo>,
+    /// O host é um cluster: só o banco 0 existe, e contagens, buscas e
+    /// resumos já cobrem todos os shards.
+    pub cluster: bool,
+    /// Quantos shards (primários) o host tem; 1 fora do modo cluster.
+    pub shards: u32,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -278,11 +283,16 @@ impl Tools {
         let sizes = crate::commands::list_dbs(&self.state, &args.host_id)
             .await
             .map_err(erro)?;
+        let topologia = crate::commands::topology(&self.state, &args.host_id)
+            .await
+            .map_err(erro)?;
         Ok(Json(DatabasesResult {
             databases: sizes
                 .into_iter()
                 .map(|(db, keys)| DatabaseInfo { db, keys })
                 .collect(),
+            cluster: topologia.cluster,
+            shards: topologia.shards,
         }))
     }
 
@@ -299,10 +309,17 @@ impl Tools {
         // O índice é um retrato. Responder uma pergunta da LLM com um
         // retrato velho faria o raciocínio dela sair de um dado que já não
         // vale — e, ao contrário de uma pessoa, ela não tem como desconfiar.
+        let shards = self
+            .state
+            .pool
+            .topology(&host, pw.as_deref())
+            .await
+            .map_err(|e| erro(e.into()))?
+            .1;
         let scanned_first = match self
             .state
             .index
-            .last_scan(&args.host_id, args.db)
+            .last_scan(&args.host_id, args.db, shards)
             .map_err(|e| erro(e.into()))?
         {
             Some(report) => {
@@ -628,6 +645,8 @@ impl Tools {
     instructions = "Ferramentas de LEITURA sobre os bancos Redis cadastrados no aplicativo Suga-Redis. \
 Comece sempre por `list_hosts` para descobrir os ids e, principalmente, o AMBIENTE de cada host. \
 Um host marcado como `prod` é um banco de produção de verdade: trate o que você lê dele como dado real de pessoas. \
+Um host em cluster (list_databases devolve cluster: true) tem só o banco 0; contagens, buscas e resumos já cobrem todos os shards. \
+Erro de nó inalcançável é de rede desta máquina, não do banco. \
 Nenhuma ferramenta aqui altera o que quer que seja — escrever exige que o dono libere na janela do aplicativo."
 )]
 impl ServerHandler for Tools {}
@@ -777,6 +796,81 @@ mod tests {
             panic!("esperava uma string, veio {:?}", view.value)
         };
         assert_eq!(bytes.text.as_deref(), Some(segredo));
+    }
+
+    fn montar_cluster() -> (tempfile::TempDir, Tools, String) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = AppState::open(dir.path()).unwrap();
+        let mut spec = crate::core::test_cluster::cluster_host();
+        spec.id = String::new();
+        let host_id = add_host(&state, spec, None).unwrap();
+        let socket = dir.path().join("sem-app.sock");
+        (
+            dir,
+            Tools::new(
+                std::sync::Arc::new(state),
+                socket,
+                std::time::Duration::from_millis(50),
+            ),
+            host_id,
+        )
+    }
+
+    #[tokio::test]
+    async fn list_databases_reports_cluster_and_shards() {
+        let (_dir, tools, host_id) = montar_cluster();
+        let cluster = tools
+            .list_databases(Parameters(HostArgs { host_id }))
+            .await
+            .unwrap()
+            .0;
+        assert!(cluster.cluster);
+        assert_eq!(cluster.shards, 3);
+
+        let (_dir, tools, host_id) = montar();
+        let simples = tools
+            .list_databases(Parameters(HostArgs { host_id }))
+            .await
+            .unwrap()
+            .0;
+        assert!(!simples.cluster);
+        assert_eq!(simples.shards, 1);
+    }
+
+    #[tokio::test]
+    async fn count_keys_counts_every_node_on_cluster() {
+        use crate::core::test_cluster::{CLUSTER_PORTS, key_on_port, raw_node, wipe_prefix};
+        let prefix = "mcp_t8:conta:";
+        wipe_prefix(prefix).await;
+        for port in CLUSTER_PORTS {
+            let mut conn = raw_node(port).await;
+            let key = format!("{prefix}{}", key_on_port(port, "mcpconta"));
+            set(&mut conn, &key, "x").await;
+        }
+
+        let (_dir, tools, host_id) = montar_cluster();
+        let total = tools
+            .count_keys(Parameters(PrefixArgs {
+                host_id,
+                db: 0,
+                prefix: prefix.to_string(),
+            }))
+            .await
+            .unwrap()
+            .0;
+
+        wipe_prefix(prefix).await;
+        assert_eq!(total.keys, 3);
+    }
+
+    #[test]
+    fn instructions_explain_cluster_mode() {
+        let info = <Tools as rmcp::ServerHandler>::get_info(&montar().1);
+        let texto = info.instructions.unwrap_or_default();
+        assert!(texto.contains("cluster: true"), "{texto}");
+        assert!(texto.contains("banco 0"), "{texto}");
+        assert!(texto.contains("shards"), "{texto}");
+        assert!(texto.contains("nó inalcançável"), "{texto}");
     }
 
     #[tokio::test]

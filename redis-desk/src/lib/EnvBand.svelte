@@ -13,9 +13,11 @@
 		host: Host | null;
 		/** Tempo de resposta do último teste de conexão, em milissegundos. */
 		latencyMs?: number | null;
+		/** Forma do servidor, se já conhecida; só o cluster ganha um rótulo. */
+		topologia?: { cluster: boolean; shards: number } | null;
 	}
 
-	let { host, latencyMs = null }: Props = $props();
+	let { host, latencyMs = null, topologia = null }: Props = $props();
 
 	let chrome = $derived(host ? envChrome(host.env) : null);
 </script>
@@ -30,6 +32,11 @@
 		<span class="stamp">{chrome.label}</span>
 		<span class="name">{host.name}</span>
 		<span class="addr mono">{host.addr}:{host.port}/{host.db}</span>
+		{#if topologia?.cluster}
+			<span class="cluster mono" data-testid="env-band-cluster"
+				>{t("cluster.rotulo", { shards: topologia.shards })}</span
+			>
+		{/if}
 		{#if latencyMs !== null}
 			<span class="latency mono">{latencyMs} ms</span>
 		{/if}
@@ -75,6 +82,12 @@
 
 	.addr {
 		opacity: 0.82;
+	}
+
+	/* Minúsculas e apagado: caixa alta é só do ambiente. */
+	.cluster {
+		opacity: 0.82;
+		text-transform: none;
 	}
 
 	.latency {

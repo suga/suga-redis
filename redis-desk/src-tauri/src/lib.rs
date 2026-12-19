@@ -119,6 +119,7 @@ pub fn run() {
             commands::cmd_remove_host,
             commands::cmd_reorder_hosts,
             commands::cmd_connect,
+            commands::cmd_topology,
             commands::cmd_disconnect,
             commands::cmd_test_host,
             commands::cmd_list_dbs,

@@ -1744,8 +1744,8 @@ fn build_restore_pipeline(
 mod tests {
     use super::*;
     use crate::core::bulk::UNLINK_BATCH;
+    use crate::core::cluster::Conn;
     use crate::core::conn::Pool;
-    use redis::aio::MultiplexedConnection;
 
     fn test_host() -> Host {
         Host {
@@ -1770,7 +1770,7 @@ mod tests {
         }
     }
 
-    async fn del(conn: &mut MultiplexedConnection, keys: &[&str]) {
+    async fn del(conn: &mut Conn, keys: &[&str]) {
         for key in keys {
             let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         }
@@ -1791,6 +1791,124 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let history = History::open(&dir.path().join("suga-redis.sqlite")).unwrap();
         (dir, history)
+    }
+
+    // ---- modo cluster: voltar atrás em cada nó (spec §10) ----
+
+    async fn get_on(port: u16, key: &str) -> Option<String> {
+        let mut node = crate::core::test_cluster::raw_node(port).await;
+        redis::cmd("GET")
+            .arg(key)
+            .query_async(&mut node)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_a_key_on_every_node() {
+        use crate::core::test_cluster::{
+            CLUSTER_PORTS, cluster_host, key_on_port, raw_node, wipe_prefix,
+        };
+
+        let prefix = "t9volta:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let (_dir, history) = open_history();
+
+        for port in CLUSTER_PORTS {
+            let key = format!("{prefix}{}", key_on_port(port, "volta"));
+            let _: () = redis::cmd("SET")
+                .arg(&key)
+                .arg("antes")
+                .query_async(&mut raw_node(port).await)
+                .await
+                .unwrap();
+
+            let id = history
+                .write_with_backup(
+                    &pool,
+                    &host,
+                    None,
+                    0,
+                    &key,
+                    &WriteOp::SetString {
+                        value: text("depois"),
+                    },
+                    Actor::Human,
+                )
+                .await
+                .unwrap();
+            assert_eq!(get_on(port, &key).await.as_deref(), Some("depois"));
+
+            history.rollback(&pool, &host, None, id).await.unwrap();
+            assert_eq!(
+                get_on(port, &key).await.as_deref(),
+                Some("antes"),
+                "nó {port}: a volta tinha de repor o valor"
+            );
+        }
+        wipe_prefix(prefix).await;
+    }
+
+    #[tokio::test]
+    async fn bulk_rollback_restores_keys_on_every_node() {
+        use crate::core::test_cluster::{
+            CLUSTER_PORTS, cluster_host, key_on_port, raw_node, wipe_prefix,
+        };
+
+        let prefix = "t9voltamassa:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let mut keys = Vec::new();
+        for port in CLUSTER_PORTS {
+            let key = format!("{prefix}{}", key_on_port(port, "massa"));
+            let _: () = redis::cmd("SET")
+                .arg(&key)
+                .arg(format!("v{port}"))
+                .query_async(&mut raw_node(port).await)
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+
+        let (_dir, history) = open_history();
+        let cancel = AtomicBool::new(false);
+        let prefixes = vec![prefix.to_string()];
+        let outcome = history
+            .delete_prefix_with_backup(
+                &pool,
+                &host,
+                None,
+                0,
+                BulkDelete {
+                    prefixes: &prefixes,
+                    keys: &keys,
+                    backup: BackupChoice::Inline,
+                    cancel: &cancel,
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.deleted, 3);
+        for (port, key) in CLUSTER_PORTS.iter().zip(&keys) {
+            assert_eq!(get_on(*port, key).await, None, "nó {port}");
+        }
+
+        history
+            .rollback(&pool, &host, None, linha(&outcome))
+            .await
+            .unwrap();
+        for (port, key) in CLUSTER_PORTS.iter().zip(&keys) {
+            assert_eq!(
+                get_on(*port, key).await,
+                Some(format!("v{port}")),
+                "nó {port}: a volta em massa tinha de repor a chave"
+            );
+        }
+        wipe_prefix(prefix).await;
     }
 
     #[tokio::test]
@@ -2666,11 +2784,7 @@ mod tests {
 
     /// Cria `quantas` chaves string sob `prefix` — `MSET` sobrescreve o
     /// que tiver sobrado de uma execução anterior — e devolve os nomes.
-    async fn seed_keys(
-        conn: &mut MultiplexedConnection,
-        prefix: &str,
-        quantas: usize,
-    ) -> Vec<String> {
+    async fn seed_keys(conn: &mut Conn, prefix: &str, quantas: usize) -> Vec<String> {
         let keys: Vec<String> = (0..quantas).map(|n| format!("{prefix}{n}")).collect();
         let mut mset = redis::cmd("MSET");
         for key in &keys {
@@ -2680,7 +2794,7 @@ mod tests {
         keys
     }
 
-    async fn exists(conn: &mut MultiplexedConnection, keys: &[String]) -> u64 {
+    async fn exists(conn: &mut Conn, keys: &[String]) -> u64 {
         redis::cmd("EXISTS")
             .arg(keys)
             .query_async(conn)
@@ -2688,7 +2802,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn drop_keys(conn: &mut MultiplexedConnection, keys: &[String]) {
+    async fn drop_keys(conn: &mut Conn, keys: &[String]) {
         let _: () = redis::cmd("DEL").arg(keys).query_async(conn).await.unwrap();
     }
 
@@ -3128,7 +3242,7 @@ mod tests {
 
     /// Cria um `set` — tipo somente leitura, que a volta atrás não sabe
     /// recriar — para servir de chave que falha no meio de um lote.
-    async fn seed_set(conn: &mut MultiplexedConnection, key: &str) {
+    async fn seed_set(conn: &mut Conn, key: &str) {
         let _: () = redis::cmd("DEL").arg(key).query_async(conn).await.unwrap();
         let _: () = redis::cmd("SADD")
             .arg(key)

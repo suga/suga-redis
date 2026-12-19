@@ -86,6 +86,16 @@ jobs:
           npm ci
           npm run build
 
+      # Cluster de três primários (7300–7302) para os testes do modo cluster.
+      # Um contêiner só, pelo mesmo script que se usa na máquina de quem
+      # desenvolve.
+      - name: cluster de teste
+        run: redis-desk/scripts/test-redis.sh cluster-up
+
+      # O mesmo cluster com TLS (7400–7402), para `tls_cluster_connects`.
+      - name: cluster de teste com TLS
+        run: redis-desk/scripts/test-redis.sh cluster-tls-up
+
       - name: formato
         working-directory: redis-desk/src-tauri
         run: cargo fmt --check
@@ -110,8 +120,13 @@ jobs:
       # encontra pronto e simplesmente abre.
       #
       # Ele nasce e morre dentro deste job, e nunca guardou nada de ninguém.
+      #
+      # `SUGA_REQUIRE_CLUSTER_TLS=1`: o cluster TLS subiu num passo acima, e
+      # aqui a ausência dele é falha — não um teste que se pula calado.
       - name: testes
         working-directory: redis-desk/src-tauri
+        env:
+          SUGA_REQUIRE_CLUSTER_TLS: "1"
         run: |
           mkdir -p "$HOME/.local/share/keyrings"
           cat > "$HOME/.local/share/keyrings/login.keyring" <<'EOF'
