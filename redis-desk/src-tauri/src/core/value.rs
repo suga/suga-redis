@@ -2168,6 +2168,61 @@ mod write_tests {
         }
     }
 
+    /// Spec §10: escrita e prazo em cada um dos três nós, conferidos direto
+    /// no nó dono.
+    #[tokio::test]
+    async fn apply_write_and_set_ttl_reach_every_node() {
+        use crate::core::test_cluster::{
+            CLUSTER_PORTS, cluster_host, key_on_port, raw_node, wipe_prefix,
+        };
+
+        let prefix = "t9escrita:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        for port in CLUSTER_PORTS {
+            let key = format!("{prefix}{}", key_on_port(port, "escrita"));
+            let set = WriteOp::SetString {
+                value: text(&format!("v{port}")),
+            };
+            apply_write(&pool, &host, None, 0, &key, &set)
+                .await
+                .unwrap();
+            let ttl = WriteOp::SetTtl {
+                ttl_ms: Some(600_000),
+            };
+            apply_write(&pool, &host, None, 0, &key, &ttl)
+                .await
+                .unwrap();
+
+            let mut node = raw_node(port).await;
+            let valor: String = redis::cmd("GET")
+                .arg(&key)
+                .query_async(&mut node)
+                .await
+                .unwrap();
+            let pttl: i64 = redis::cmd("PTTL")
+                .arg(&key)
+                .query_async(&mut node)
+                .await
+                .unwrap();
+            assert_eq!(valor, format!("v{port}"), "nó {port}");
+            assert!(pttl > 0 && pttl <= 600_000, "nó {port}: PTTL {pttl}");
+
+            let sem_prazo = WriteOp::SetTtl { ttl_ms: None };
+            apply_write(&pool, &host, None, 0, &key, &sem_prazo)
+                .await
+                .unwrap();
+            let pttl: i64 = redis::cmd("PTTL")
+                .arg(&key)
+                .query_async(&mut node)
+                .await
+                .unwrap();
+            assert_eq!(pttl, -1, "nó {port}: o prazo tinha de sair");
+        }
+        wipe_prefix(prefix).await;
+    }
+
     #[tokio::test]
     async fn push_list_item_on_cluster_lands_once_on_the_slot_owner() {
         use crate::core::test_cluster::{cluster_host, key_on_port, raw_node, wipe_prefix};

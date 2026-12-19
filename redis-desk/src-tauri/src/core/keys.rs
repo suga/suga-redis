@@ -1971,6 +1971,10 @@ mod tests {
         wipe_prefix(prefix).await;
     }
 
+    // O primário que para DE VERDADE no meio da varredura (`CLIENT PAUSE`)
+    // mora em `tests/cluster_pausa.rs`: a pausa trava o nó para todo mundo,
+    // e lá ela roda sozinha, depois destes testes.
+
     #[tokio::test]
     async fn scan_fails_when_a_primary_is_unreachable() {
         let prefix = "t3unreach:";

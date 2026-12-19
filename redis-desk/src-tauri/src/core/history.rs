@@ -1793,6 +1793,124 @@ mod tests {
         (dir, history)
     }
 
+    // ---- modo cluster: voltar atrás em cada nó (spec §10) ----
+
+    async fn get_on(port: u16, key: &str) -> Option<String> {
+        let mut node = crate::core::test_cluster::raw_node(port).await;
+        redis::cmd("GET")
+            .arg(key)
+            .query_async(&mut node)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_a_key_on_every_node() {
+        use crate::core::test_cluster::{
+            CLUSTER_PORTS, cluster_host, key_on_port, raw_node, wipe_prefix,
+        };
+
+        let prefix = "t9volta:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let (_dir, history) = open_history();
+
+        for port in CLUSTER_PORTS {
+            let key = format!("{prefix}{}", key_on_port(port, "volta"));
+            let _: () = redis::cmd("SET")
+                .arg(&key)
+                .arg("antes")
+                .query_async(&mut raw_node(port).await)
+                .await
+                .unwrap();
+
+            let id = history
+                .write_with_backup(
+                    &pool,
+                    &host,
+                    None,
+                    0,
+                    &key,
+                    &WriteOp::SetString {
+                        value: text("depois"),
+                    },
+                    Actor::Human,
+                )
+                .await
+                .unwrap();
+            assert_eq!(get_on(port, &key).await.as_deref(), Some("depois"));
+
+            history.rollback(&pool, &host, None, id).await.unwrap();
+            assert_eq!(
+                get_on(port, &key).await.as_deref(),
+                Some("antes"),
+                "nó {port}: a volta tinha de repor o valor"
+            );
+        }
+        wipe_prefix(prefix).await;
+    }
+
+    #[tokio::test]
+    async fn bulk_rollback_restores_keys_on_every_node() {
+        use crate::core::test_cluster::{
+            CLUSTER_PORTS, cluster_host, key_on_port, raw_node, wipe_prefix,
+        };
+
+        let prefix = "t9voltamassa:";
+        wipe_prefix(prefix).await;
+        let pool = Pool::new();
+        let host = cluster_host();
+        let mut keys = Vec::new();
+        for port in CLUSTER_PORTS {
+            let key = format!("{prefix}{}", key_on_port(port, "massa"));
+            let _: () = redis::cmd("SET")
+                .arg(&key)
+                .arg(format!("v{port}"))
+                .query_async(&mut raw_node(port).await)
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+
+        let (_dir, history) = open_history();
+        let cancel = AtomicBool::new(false);
+        let prefixes = vec![prefix.to_string()];
+        let outcome = history
+            .delete_prefix_with_backup(
+                &pool,
+                &host,
+                None,
+                0,
+                BulkDelete {
+                    prefixes: &prefixes,
+                    keys: &keys,
+                    backup: BackupChoice::Inline,
+                    cancel: &cancel,
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.deleted, 3);
+        for (port, key) in CLUSTER_PORTS.iter().zip(&keys) {
+            assert_eq!(get_on(*port, key).await, None, "nó {port}");
+        }
+
+        history
+            .rollback(&pool, &host, None, linha(&outcome))
+            .await
+            .unwrap();
+        for (port, key) in CLUSTER_PORTS.iter().zip(&keys) {
+            assert_eq!(
+                get_on(*port, key).await,
+                Some(format!("v{port}")),
+                "nó {port}: a volta em massa tinha de repor a chave"
+            );
+        }
+        wipe_prefix(prefix).await;
+    }
+
     #[tokio::test]
     async fn a_entrada_guarda_a_operacao_e_nao_so_a_frase() {
         // A frase nasce aqui em português; quem a mostra é a tela, no
