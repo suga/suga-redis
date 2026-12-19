@@ -845,7 +845,7 @@ mod tests {
         for port in CLUSTER_PORTS {
             let mut conn = raw_node(port).await;
             let key = format!("{prefix}{}", key_on_port(port, "mcpconta"));
-            set_node(&mut conn, &key).await;
+            set(&mut conn, &key, "x").await;
         }
 
         let (_dir, tools, host_id) = montar_cluster();
@@ -863,16 +863,14 @@ mod tests {
         assert_eq!(total.keys, 3);
     }
 
-    async fn set_node(conn: &mut MultiplexedConnection, key: &str) {
-        set(conn, key, "x").await;
-    }
-
     #[test]
     fn instructions_explain_cluster_mode() {
         let info = <Tools as rmcp::ServerHandler>::get_info(&montar().1);
         let texto = info.instructions.unwrap_or_default();
         assert!(texto.contains("cluster: true"), "{texto}");
         assert!(texto.contains("banco 0"), "{texto}");
+        assert!(texto.contains("shards"), "{texto}");
+        assert!(texto.contains("nó inalcançável"), "{texto}");
     }
 
     #[tokio::test]

@@ -629,9 +629,14 @@ pub async fn scan_tree(
         Ok((host, pw)) => {
             registrar(state, "scan_tree", host_id, Some(&host), Some(db), async {
                 let chave = (host_id.to_string(), db);
-                // Abre a conexão ANTES de olhar o disco: o número de shards vem
-                // dela, não de um palpite (a árvore guardada só vale para ele).
-                let shards = state.pool.topology(&host, pw.as_deref()).await?.1;
+                // O número de shards vem de uma conexão de verdade, não de um
+                // palpite (a árvore guardada só vale para ele): o que o pool já
+                // sabe, sem abrir nada — e assim a árvore guardada aparece
+                // mesmo com o Redis fora —, ou, na primeira vez, conectando.
+                let shards = match state.pool.known_shards(&host.id) {
+                    Some(shards) => shards,
+                    None => state.pool.topology(&host, pw.as_deref()).await?.1,
+                };
                 let vitrine = arvore_para_mostrar(state, &chave, shards);
                 let fresca = Arc::new(Mutex::new(KeyTrie::new()));
 
@@ -705,6 +710,9 @@ pub async fn scan_tree(
                     // Guardar é conveniência para a PRÓXIMA abertura; uma
                     // falha aqui não pode virar erro de uma varredura que
                     // deu certo e já está na tela.
+                    // Com os shards de DEPOIS da varredura: ela relê a
+                    // topologia no início, e um shard novo muda a conta.
+                    let shards = state.pool.known_shards(host_id).unwrap_or(shards);
                     let _ = state.index.save_tree(host_id, db, shards, &bytes);
                 }
                 Ok(())
@@ -3673,6 +3681,46 @@ mod tests {
         });
 
         porta
+    }
+
+    /// Com o número de shards já conhecido, a árvore guardada aparece antes
+    /// de qualquer conexão nova — mesmo com o Redis fora do ar.
+    #[tokio::test]
+    async fn scan_tree_shows_the_stored_tree_with_redis_down() {
+        let (_dir, state) = test_state();
+        let mut conn = raw_conn().await;
+        let chave = "fora_rs_test:arvore:1";
+        set_string(&mut conn, chave, "x").await;
+
+        let (morre, aviso) = tokio::sync::watch::channel(false);
+        let porta = redis_proxy(aviso).await;
+        // Banco padrão 0; a árvore é do 10 (`TEST_DB`): a conexão do banco
+        // padrão não está aberta quando o Redis cai.
+        let spec = Host {
+            db: 0,
+            ..host_spec_on_port(Env::Dev, porta)
+        };
+        let host_id = add_host(&state, spec, None).unwrap();
+        scan_tree(&state, &host_id, TEST_DB, |_| {}).await.unwrap();
+        del(&mut conn, chave).await;
+
+        let host = state.host_by_id(&host_id).unwrap();
+        state.pool.drop_host(&host);
+        state.pool.get(&host, TEST_DB, None).await.unwrap();
+        assert_eq!(state.pool.known_shards(&host_id), Some(1));
+        morre.send(true).unwrap();
+
+        let retratos = std::sync::Mutex::new(Vec::new());
+        let _ = scan_tree(&state, &host_id, TEST_DB, |r| {
+            retratos.lock().unwrap().push(r)
+        })
+        .await;
+        let retratos = retratos.into_inner().unwrap();
+        let primeiro = retratos
+            .first()
+            .expect("nenhum retrato: a árvore guardada não apareceu");
+        assert!(primeiro.cached_at.is_some(), "{primeiro:?}");
+        assert!(primeiro.root.iter().any(|b| b.label == "fora_rs_test"));
     }
 
     #[tokio::test]

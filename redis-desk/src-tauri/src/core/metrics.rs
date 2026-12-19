@@ -276,7 +276,8 @@ pub fn completar_keyspace(amostra: &mut InfoSample, db: u8, dbsize: u64) {
 
 /// Funde as leituras de `INFO` de todos os primários numa só (spec §6).
 /// Soma o que é volume, pega o pior caso do que é latência/fragmentação e o
-/// menor `uptime_secs` (o nó que reiniciou há menos tempo). O `run_id` vira a
+/// menor `uptime_secs` (o nó que reiniciou há menos tempo). `maxmemory` só
+/// soma quando todos os nós têm limite; um sem limite deixa o total sem. O `run_id` vira a
 /// lista ordenada dos `run_id` dos nós: reiniciar qualquer um muda o texto, e
 /// a tela descarta as taxas calculadas entre as duas leituras.
 pub fn aggregate(samples: &[InfoSample]) -> InfoSample {
@@ -332,7 +333,10 @@ pub fn aggregate(samples: &[InfoSample]) -> InfoSample {
         role: first.role.clone(),
         ops_per_sec: soma_f(samples.iter().map(|s| s.ops_per_sec)),
         used_memory: soma_u(samples.iter().map(|s| s.used_memory)),
-        maxmemory: soma_u(samples.iter().map(|s| s.maxmemory)),
+        // `None` aqui é "sem limite" (o servidor disse 0) ou "não informou":
+        // um nó sem limite deixa o cluster sem limite. Só soma quando TODOS
+        // têm limite.
+        maxmemory: samples.iter().map(|s| s.maxmemory).sum::<Option<u64>>(),
         maxmemory_policy: first.maxmemory_policy.clone(),
         connected_clients: soma_u(samples.iter().map(|s| s.connected_clients)),
         blocked_clients: soma_u(samples.iter().map(|s| s.blocked_clients)),
@@ -639,6 +643,48 @@ mod tests {
         assert_eq!(total.fragmentation, None);
     }
 
+    /// Regra decidida: um nó sem limite (`maxmemory:0`, que vira `None`)
+    /// deixa o cluster sem limite; só soma quando todos têm limite.
+    #[test]
+    fn aggregate_maxmemory_is_unlimited_if_any_node_is() {
+        let com = |n: u64| parse_info(&format!("run_id:x\r\nmaxmemory:{n}\r\n"), 1);
+        let todos = aggregate(&[com(100), com(200), com(300)]);
+        assert_eq!(todos.maxmemory, Some(600));
+        let um_sem = aggregate(&[com(100), com(0), com(300)]);
+        assert_eq!(
+            um_sem.maxmemory, None,
+            "um nó sem limite: cluster sem limite"
+        );
+    }
+
+    #[test]
+    fn aggregate_percentiles_ignore_nodes_without_them() {
+        let sem = parse_info(
+            "cmdstat_get:calls=1,usec=1,usec_per_call=1.00,rejected_calls=0,failed_calls=0\r\n",
+            1,
+        );
+        let com = parse_info(
+            "cmdstat_get:calls=2,usec=2,usec_per_call=3.00,rejected_calls=0,failed_calls=0\r\nlatency_percentiles_usec_get:p50=1.0,p99=9.0,p99.9=20.0\r\n",
+            1,
+        );
+        for ordem in [[sem.clone(), com.clone()], [com, sem]] {
+            let total = aggregate(&ordem);
+            let get = &total.commands[0];
+            assert_eq!(get.calls, 3);
+            assert_eq!(get.usec_per_call, 3.0);
+            assert_eq!(get.p50_us, Some(1.0));
+            assert_eq!(get.p99_us, Some(9.0));
+            assert_eq!(get.p999_us, Some(20.0));
+        }
+    }
+
+    #[test]
+    fn aggregate_uptime_uses_the_nodes_that_report_it() {
+        let com = parse_info("uptime_in_seconds:500\r\n", 1);
+        let sem = parse_info("run_id:b\r\n", 1);
+        assert_eq!(aggregate(&[sem, com]).uptime_secs, Some(500));
+    }
+
     #[tokio::test]
     async fn read_info_on_cluster_counts_keys_on_every_node() {
         use crate::core::test_cluster::*;
@@ -760,15 +806,24 @@ mod tests {
             assert!(achados >= 1, "nenhum SET do teste no slowlog: {entradas:?}");
         });
         let resultado = corpo.await;
+        // Restaura TODOS os nós antes de falhar por qualquer coisa: parar no
+        // primeiro erro deixaria os outros com o limiar em 0 para a suíte.
+        let mut falhas = Vec::new();
         for (port, v) in originais {
-            let _: () = redis::cmd("CONFIG")
+            let restaurado: redis::RedisResult<()> = redis::cmd("CONFIG")
                 .arg("SET")
                 .arg("slowlog-log-slower-than")
                 .arg(v)
                 .query_async(&mut raw_node(port).await)
-                .await
-                .unwrap();
+                .await;
+            if let Err(err) = restaurado {
+                falhas.push(format!("nó {port}: {err}"));
+            }
         }
         resultado.unwrap();
+        assert!(
+            falhas.is_empty(),
+            "restauração do slowlog falhou: {falhas:?}"
+        );
     }
 }

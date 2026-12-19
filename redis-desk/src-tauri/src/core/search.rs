@@ -50,13 +50,13 @@
 //! (host, banco), e sem ela uma busca por `R$` devolveria vazio em silêncio,
 //! que é o pior desfecho possível.
 
-use crate::core::cluster::pipe_by_owner;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
+use super::cluster::pipe_by_owner;
 use super::config::Host;
 use super::conn::{ConnError, Pool};
 use super::index::{Index, Result, kind_from_label, now_unix_ms};

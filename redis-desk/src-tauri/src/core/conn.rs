@@ -281,7 +281,10 @@ impl Pool {
     }
 
     /// Se o host é cluster e quantos shards tem (1 no modo simples), a
-    /// partir da conexão do banco padrão do host.
+    /// partir da conexão do banco padrão do host (`host.db`), qualquer que
+    /// seja o banco aberto na tela: num cluster só existe o banco 0 (e
+    /// `host.db` tem de ser 0, ou a conexão falha com `ClusterSingleDb`); no
+    /// modo simples a resposta é sempre `(false, 1)`, em qualquer banco.
     pub async fn topology(&self, host: &Host, pw: Option<&str>) -> Result<(bool, u32)> {
         let conn = self.get(host, host.db, pw).await?;
         Ok((conn.is_cluster(), conn.shards()))
@@ -1673,6 +1676,93 @@ mod tests {
                 assert_eq!(node, "127.0.0.1:7999");
             }
             other => panic!("esperava ClusterNodeUnreachable, veio {other:?}"),
+        }
+    }
+
+    /// As marcas `\u{1}`/`\u{2}` que levam o nó até `classify` nunca chegam
+    /// à tela: nem pelo `classify` de um erro marcado (qualquer tipo), nem
+    /// pelo texto fixo de alguma variante. O `match` exaustivo obriga quem
+    /// criar variante nova a passar por aqui.
+    #[test]
+    fn no_conn_error_display_carries_the_node_markers() {
+        let host = test_host("Cluster forjado", TEST_PORT);
+        let marked = |err: redis::RedisError| node_io_error(&node(7999), err);
+        let io = || {
+            redis::RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "recusou",
+            ))
+        };
+        let mut errors = vec![
+            classify(&host, marked(io())),
+            classify(
+                &host,
+                marked(redis::RedisError::from((
+                    redis::ErrorKind::ClusterConnectionNotFound,
+                    "sem conexão",
+                ))),
+            ),
+            classify(
+                &host,
+                marked(redis::RedisError::from((
+                    redis::ErrorKind::Server(redis::ServerErrorKind::ResponseError),
+                    "ERR",
+                ))),
+            ),
+            classify(&host, io()),
+        ];
+        let text = |s: &str| s.to_string();
+        for err in [
+            ConnError::Unreachable {
+                host: text("h"),
+                detail: text("d"),
+            },
+            ConnError::Auth { host: text("h") },
+            ConnError::ClusterSingleDb { host: text("h") },
+            ConnError::ClusterTopology {
+                host: text("h"),
+                detail: classify(&host, marked(io())).to_string(),
+            },
+            ConnError::Protocol(text("p")),
+            ConnError::KeyGone(text("k")),
+            ConnError::NotEditable {
+                key: text("k"),
+                kind: text("t"),
+            },
+            ConnError::Ambiguous {
+                key: text("k"),
+                detail: text("d"),
+            },
+            ConnError::ClusterMoved { host: text("h") },
+            ConnError::ClusterNodeUnreachable {
+                host: text("h"),
+                node: text("n"),
+            },
+            ConnError::ClusterUndetected { host: text("h") },
+            ConnError::CrossSlot,
+        ] {
+            match &err {
+                ConnError::Unreachable { .. }
+                | ConnError::Auth { .. }
+                | ConnError::ClusterSingleDb { .. }
+                | ConnError::ClusterTopology { .. }
+                | ConnError::Protocol(_)
+                | ConnError::KeyGone(_)
+                | ConnError::NotEditable { .. }
+                | ConnError::Ambiguous { .. }
+                | ConnError::ClusterMoved { .. }
+                | ConnError::ClusterNodeUnreachable { .. }
+                | ConnError::ClusterUndetected { .. }
+                | ConnError::CrossSlot => {}
+            }
+            errors.push(err);
+        }
+        for err in errors {
+            let shown = err.to_string();
+            assert!(
+                !shown.contains(['\u{1}', '\u{2}']),
+                "marca de nó vazou para a tela: {shown:?}"
+            );
         }
     }
 

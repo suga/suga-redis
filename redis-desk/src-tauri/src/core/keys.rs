@@ -766,7 +766,6 @@ pub async fn scan_trie(
         // sobreviverem ao recomeço.
         trie.lock().unwrap().limpar();
 
-        let mut count = SCAN_COUNT;
         // `None` para o PRIMEIRO lote mandar retrato na hora: esperar o
         // intervalo deixaria a tela em branco no começo justamente quando a
         // pessoa está esperando ver alguma coisa.
@@ -779,6 +778,17 @@ pub async fn scan_trie(
         let total_alvos = alvos.len();
         for (indice, alvo) in alvos.iter().enumerate() {
             let ultimo_alvo = indice + 1 == total_alvos;
+            // Cada primário começa do zero: o lote que servia a um nó grande
+            // não diz nada do próximo, e a rede até ele pode ser outra. No
+            // cluster, a linha de base é um `PING` ao próprio nó (o `DBSIZE`
+            // vai a todos e mede o mais lento); no modo simples, segue sendo o
+            // `DBSIZE` lá de cima.
+            let mut count = SCAN_COUNT;
+            if let ScanTarget::Node(_) = alvo {
+                let ping = std::time::Instant::now();
+                let _: String = conn.query_on(alvo, &redis::cmd("PING")).await?;
+                rede = ping.elapsed();
+            }
             let mut inicio = std::time::Instant::now();
             let (mut next, mut lote) = pedir_scan(&mut conn, alvo, 0, count).await?;
 
