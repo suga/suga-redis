@@ -33,6 +33,13 @@
 	--homolog: #c98a20;
 	--dev: #4e7a4a;
 
+	/* Erro, falha e aviso: paleta própria, apagada. Deliberadamente NÃO é o
+	   `--prod` — neste app o vermelho forte quer dizer "você está em
+	   produção", e gastá-lo num erro ensinaria a pessoa a ignorá-lo. */
+	--danger: #e49a94;
+	--danger-border: #5e3a38;
+	--danger-bg: #2e2326;
+
 	/* Traços: a separação entre áreas é uma linha, nunca uma sombra. */
 	--rule: #343a41;
 	--rule-strong: #434a53;

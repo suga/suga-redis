@@ -714,7 +714,7 @@
 	.erro-ordem {
 		margin: 0.5rem 0.8rem 0;
 		font-size: 0.8rem;
-		color: var(--danger, var(--text));
+		color: var(--danger);
 	}
 
 	.abrir {

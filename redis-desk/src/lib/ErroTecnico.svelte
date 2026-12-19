@@ -35,13 +35,13 @@
 	.erro {
 		padding: 0.5rem 0.6rem;
 		border-radius: 4px;
-		background: color-mix(in srgb, var(--danger, var(--prod)) 12%, transparent);
-		border: 1px solid color-mix(in srgb, var(--danger, var(--prod)) 35%, transparent);
+		background: var(--danger-bg);
+		border: 1px solid var(--danger-border);
 	}
 
 	.assunto {
 		margin: 0;
-		color: var(--danger-text, var(--text));
+		color: var(--danger);
 		font-size: 0.9rem;
 	}
 

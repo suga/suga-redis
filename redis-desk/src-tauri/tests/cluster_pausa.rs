@@ -15,7 +15,10 @@ use suga_redis_lib::core::config::{Env, Host};
 use suga_redis_lib::core::conn::{ConnError, Pool};
 use suga_redis_lib::core::keys::scan_all;
 
-/// Portas dos primários e as faixas que o `--cluster create` lhes dá.
+/// Portas dos primários e as faixas que o `--cluster create` lhes dá. Cópia
+/// de `CLUSTER_PORTS` + `RANGES` de `src/core/test_cluster.rs` (que é
+/// `cfg(test)` da biblioteca e não chega a um teste de integração): mudou
+/// lá, muda aqui.
 const NODES: [(u16, u16, u16); 3] = [(7300, 0, 5460), (7301, 5461, 10922), (7302, 10923, 16383)];
 
 const PAUSA_MS: u64 = 3000;
