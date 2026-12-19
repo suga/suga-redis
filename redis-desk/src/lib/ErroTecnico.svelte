@@ -35,8 +35,8 @@
 	.erro {
 		padding: 0.5rem 0.6rem;
 		border-radius: 4px;
-		background: color-mix(in srgb, var(--danger) 12%, transparent);
-		border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+		background: color-mix(in srgb, var(--danger, var(--prod)) 12%, transparent);
+		border: 1px solid color-mix(in srgb, var(--danger, var(--prod)) 35%, transparent);
 	}
 
 	.assunto {
@@ -50,7 +50,7 @@
 	.detalhe {
 		margin: 0.35rem 0 0;
 		font-size: 0.78rem;
-		color: var(--muted);
+		color: var(--text-dim);
 		overflow-wrap: anywhere;
 	}
 </style>

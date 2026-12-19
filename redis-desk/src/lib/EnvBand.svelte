@@ -86,7 +86,7 @@
 
 	/* Minúsculas e apagado: caixa alta é só do ambiente. */
 	.cluster {
-		color: var(--muted);
+		opacity: 0.82;
 		text-transform: none;
 	}
 
